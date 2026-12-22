@@ -93,7 +93,7 @@ public class Launcher extends Activity {
     static final int TAB_COUNT = 6;
     private static final int UPDATE_PERMISSION_REQUEST = 10;
     private static final String RELEASES_API =
-            "https://api.github.com/repos/liulianpi716-ui/P5R-Android-Plus/releases?per_page=100";
+            "https://api.github.com/repos/liulianpi716-ui/P5R-Shift/releases?per_page=100";
 
     static final int PICK_ZIP = 1, PICK_FOLDER = 2, PICK_GAME = 3, PICK_KEYS = 4,
             PICK_ICON = 5, PREPARE = 6, PICK_CPK = 7, PICK_DRIVER = 8, PICK_WALLPAPER = 9;
@@ -2065,7 +2065,7 @@ public class Launcher extends Activity {
                 t("Interfaz en chino simplificado y vibración táctil.", "Simplified Chinese interface and touch feedback."),
                 t("VER GITHUB", "OPEN GITHUB"),
                 v -> openCreditLink("https://github.com/qwqqvq123456/P5R-Android-Plus"), null, null, false);
-        addActionRow(list, "P5R Android Plus · liulianpi716-ui",
+        addActionRow(list, "P5R Shift · liulianpi716-ui",
                 t("Mantenimiento de esta versión.", "Maintainer of this edition."),
                 t("MI GITHUB", "MY GITHUB"),
                 v -> openCreditLink("https://github.com/liulianpi716-ui"), null, null, true);
@@ -3048,9 +3048,9 @@ public class Launcher extends Activity {
                             JSONObject asset = assets.optJSONObject(a);
                             if (asset == null) continue;
                             String name = asset.optString("name", "");
-                            if (!"p5r.apk".equalsIgnoreCase(name) && !"p5rp.apk".equalsIgnoreCase(name)) continue;
+                            if (!"P5R-Shift.apk".equalsIgnoreCase(name)) continue;
                             String url = asset.optString("browser_download_url", "");
-                            if (!url.startsWith("https://github.com/liulianpi716-ui/P5R-Android-Plus/releases/download/")) continue;
+                            if (!url.startsWith("https://github.com/liulianpi716-ui/P5R-Shift/releases/download/")) continue;
                             if (newestVersion == null || compareVersions(tag, newestVersion) > 0) {
                                 newestVersion = tag;
                                 newestUrl = url;

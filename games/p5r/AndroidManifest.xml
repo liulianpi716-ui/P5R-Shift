@@ -5,9 +5,9 @@
      all-files access. The native build (NX_NCE, build_android.cmd -Nce) holds no game code: it runs exefs/ as it is.
      The recompiled build (analysis/ and the game's code compiled in) is private to the owner of the game. -->
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
-    package="io.github.synndras.p5rp"
-    android:versionCode="135"
-    android:versionName="0.5.31">
+    package="io.github.liulianpi716.p5rshift"
+    android:versionCode="136"
+    android:versionName="0.5.32">
 
     <uses-sdk android:minSdkVersion="29" android:targetSdkVersion="35" />
     <uses-permission android:name="android.permission.MANAGE_EXTERNAL_STORAGE" />
@@ -25,11 +25,11 @@
     <uses-feature android:name="android.hardware.touchscreen" android:required="false" />
 
     <application
-        android:label="P5RP"
+        android:label="P5R Shift"
         android:requestLegacyExternalStorage="true"
         android:hasCode="true"
         android:extractNativeLibs="true"
-        android:debuggable="true"
+        android:debuggable="false"
         android:isGame="true"
         android:appCategory="game"
         android:largeHeap="true"
@@ -78,7 +78,7 @@
             android:theme="@android:style/Theme.Translucent.NoTitleBar.Fullscreen" />
         <provider
             android:name="io.github.p5rrecomp.LogProvider"
-            android:authorities="io.github.synndras.p5rp.logprovider"
+            android:authorities="io.github.liulianpi716.p5rshift.logprovider"
             android:exported="false"
             android:grantUriPermissions="true" />
     </application>
