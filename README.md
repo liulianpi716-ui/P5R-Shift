@@ -1,0 +1,41 @@
+# P5R Android Plus
+
+面向 Android ARM64 的《女神异闻录 5 皇家版》非官方运行环境。本分支在中文启动器上继续维护画面、触控布局和输入提示。
+
+**仓库仅提供源码和构建资源。** 运行需要自行准备拥有使用权的 Switch 版 1.0.0 游戏数据和必要的本地文件。请勿向仓库、Issue 或讨论区上传游戏文件、密钥、存档和完整日志。
+
+## 主要功能
+
+- 画面支持从 360P 到 4K 的多个档位，提供锐化、抗锯齿、宽屏和性能选项。新安装默认 1080P、CAS 强锐化和 60 FPS 上限。实际帧率和可用分辨率取决于设备。
+- 触屏预设包括 Xbox、Switch、PS4、PS5 和键盘。新安装默认 Xbox。自定义布局首次显示 Xbox 提示，按下虚拟键或使用外设后跟随输入来源。
+- 布局编辑器支持跨设备混搭、重复按键、分组拖动、坐标微调、大小和透明度调整。可另存、重命名和导入导出布局。
+- 触点按起始位置区分按键和视角拖动。游戏内键盘映射与虚拟按键排列可分别调整。
+
+## 快速开始
+
+1. 按 [构建说明](BUILDING.md) 生成 APK。自行构建时请妥善保管签名密钥。不同签名的安装包不能直接相互覆盖，切换前请备份存档。
+2. 打开启动器，按文件页的引导在本机准备游戏数据。已有配置会保留，新安装才使用本分支的预设。
+3. 在「控制 → 编辑布局」选择预设或创建自定义布局。拖动组中央的加号可移动整组。点选大小、透明度、X 或 Y 后，红色减号和加号微调当前数值。再次点选该项恢复位置移动。
+
+默认显示帧率。支持本地调试日志的构建默认开启日志，可在文件页关闭。反馈问题时请提供版本、重现步骤和经过脱敏的必要日志片段。
+
+## 源码导航
+
+| 目录 | 内容 |
+| --- | --- |
+| [games/p5r](games/p5r) | 游戏适配、启动器、布局编辑器与控制图标 |
+| [runtime](runtime) | 运行时、输入处理与图形后端 |
+| [android](android) | Android 打包和数据导入组件 |
+| [tools](tools) | 着色器、构建辅助和分析工具 |
+| [tests](tests) | 布局、输入映射和显示设置等检查 |
+
+## 许可与鸣谢
+
+本项目延续上游的 [MIT 许可](LICENSE)。第三方组件见 [第三方声明](THIRD_PARTY_NOTICES.md) 和各组件目录中的许可。按键图标使用 [Kenney Input Prompts](games/p5r/assets/controls/LICENSE.txt)（CC0）。游戏及商标归各自权利人所有。
+
+- [BelmanteGu](https://github.com/SwitchGamesRecomp) 和 [Brandon04Gonzalez](https://github.com/Brandon04Gonzalez/p5r-android) 提供运行时和 Android 移植基础。
+- [Chakeyy](https://github.com/Chakeyy/p5r-android) 提供启动器重制基础。
+- [synndras](https://github.com/synndras/P5R-Android-Plus) 维护上游整合分支。
+- [qwqqvq123456](https://github.com/qwqqvq123456/P5R-Android-Plus) 提供本项目采用的中文分支与触屏震动支持。
+
+本分支由 [@liulianpi716-ui](https://github.com/liulianpi716-ui) 维护。

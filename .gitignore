@@ -1,0 +1,54 @@
+# Everything derived from the game, keys and firmware stays local. Never commit.
+private/
+__pycache__/
+*.pyc
+
+# Game dumps must never be committed, wherever they are dropped.
+*.xci
+*.xci.rar
+*.nsp
+*.nsz
+*.xcz
+*.rar
+*.keys
+
+# Local tooling state and run logs.
+nx.log
+*.log
+
+# ---- build outputs (never commit) ----
+private/p5r/ba_nce/
+private/p5r/apk_nce/
+private/p5r/ba/
+private/p5r/apk/
+*.o
+*.so.tmp
+*.apk
+*.zip
+
+# ---- IDE / OS ----
+.vs/
+.idea/
+Thumbs.db
+desktop.ini
+
+# Local settings, signing and user data
+*.jks
+*.keystore
+*.p12
+*.pem
+.env*
+local.properties
+config.txt
+*.sav
+*.nca
+*.nro
+*.xcz
+*.nax0
+*.kips
+*.nso
+*.ips
+*.nacp
+*.dmp
+*.so
+*.aab

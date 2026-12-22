@@ -1,0 +1,617 @@
+// The NVN present pass (docs/nvn/ANDROID-PORT.md A2; DEBUG-2.md #79): the window texture drawn into the swapchain
+// image by a render pass instead of vkCmdBlitImage.
+// - Rotated by the swapchain's preTransform: phones scan out portrait, and a pre-rotated image goes to the display
+//   controller as is (the compositor rotates otherwise, on the GPU whenever system UI is on top).
+// - Fit with bars: a 16:9 picture on a 19.5:9 screen keeps its shape.
+// - Alpha 1: an Android surface may take the image's alpha as transparency (compositeAlpha INHERIT), and the game's
+//   final image has no meaningful alpha.
+// On by default on Android. NX_PRESENT_PASS=1 turns it on elsewhere (checking it on the Mac), =0 off (the blit).
+#include <algorithm>
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <vector>
+
+#include "nvn_vk.h"
+#include "nvn_mouse_cursor_icon.h"
+#include "platform.h"
+#include "touch_layout.h"
+
+namespace nx::nvn {
+
+using namespace nx::vk;
+
+void sampler_refresh_config();   // nvn_sampler.cpp
+void draw_refresh_config();      // nvn_draw.cpp
+void pipeline_refresh_config();  // nvn_pipeline.cpp
+
+namespace {
+
+// glslc -O --target-env=vulkan1.0 of present.vert:
+//   #version 450
+//   // A triangle covering the target; uv 0..1 across it (y down, as Vulkan framebuffer coordinates).
+//   layout(location = 0) out vec2 uv;
+//   void main() {
+//       vec2 p = vec2(float((gl_VertexIndex << 1) & 2), float(gl_VertexIndex & 2));
+//       uv = p;
+//       gl_Position = vec4(p * 2.0 - 1.0, 0.0, 1.0);
+//   }
+const uint32_t kVertex[] = {
+    0x07230203, 0x00010000, 0x000d000b, 0x0000002f, 0x00000000, 0x00020011, 0x00000001, 0x0006000b, 0x00000001,
+    0x4c534c47, 0x6474732e, 0x3035342e, 0x00000000, 0x0003000e, 0x00000000, 0x00000001, 0x0008000f, 0x00000000,
+    0x00000004, 0x6e69616d, 0x00000000, 0x0000000c, 0x00000018, 0x00000020, 0x00040047, 0x0000000c, 0x0000000b,
+    0x0000002a, 0x00040047, 0x00000018, 0x0000001e, 0x00000000, 0x00030047, 0x0000001e, 0x00000002, 0x00050048,
+    0x0000001e, 0x00000000, 0x0000000b, 0x00000000, 0x00050048, 0x0000001e, 0x00000001, 0x0000000b, 0x00000001,
+    0x00050048, 0x0000001e, 0x00000002, 0x0000000b, 0x00000003, 0x00050048, 0x0000001e, 0x00000003, 0x0000000b,
+    0x00000004, 0x00020013, 0x00000002, 0x00030021, 0x00000003, 0x00000002, 0x00030016, 0x00000006, 0x00000020,
+    0x00040017, 0x00000007, 0x00000006, 0x00000002, 0x00040015, 0x0000000a, 0x00000020, 0x00000001, 0x00040020,
+    0x0000000b, 0x00000001, 0x0000000a, 0x0004003b, 0x0000000b, 0x0000000c, 0x00000001, 0x0004002b, 0x0000000a,
+    0x0000000e, 0x00000001, 0x0004002b, 0x0000000a, 0x00000010, 0x00000002, 0x00040020, 0x00000017, 0x00000003,
+    0x00000007, 0x0004003b, 0x00000017, 0x00000018, 0x00000003, 0x00040017, 0x0000001a, 0x00000006, 0x00000004,
+    0x00040015, 0x0000001b, 0x00000020, 0x00000000, 0x0004002b, 0x0000001b, 0x0000001c, 0x00000001, 0x0004001c,
+    0x0000001d, 0x00000006, 0x0000001c, 0x0006001e, 0x0000001e, 0x0000001a, 0x00000006, 0x0000001d, 0x0000001d,
+    0x00040020, 0x0000001f, 0x00000003, 0x0000001e, 0x0004003b, 0x0000001f, 0x00000020, 0x00000003, 0x0004002b,
+    0x0000000a, 0x00000021, 0x00000000, 0x0004002b, 0x00000006, 0x00000023, 0x40000000, 0x0004002b, 0x00000006,
+    0x00000025, 0x3f800000, 0x0004002b, 0x00000006, 0x00000028, 0x00000000, 0x00040020, 0x0000002c, 0x00000003,
+    0x0000001a, 0x0005002c, 0x00000007, 0x0000002e, 0x00000025, 0x00000025, 0x00050036, 0x00000002, 0x00000004,
+    0x00000000, 0x00000003, 0x000200f8, 0x00000005, 0x0004003d, 0x0000000a, 0x0000000d, 0x0000000c, 0x000500c4,
+    0x0000000a, 0x0000000f, 0x0000000d, 0x0000000e, 0x000500c7, 0x0000000a, 0x00000011, 0x0000000f, 0x00000010,
+    0x0004006f, 0x00000006, 0x00000012, 0x00000011, 0x000500c7, 0x0000000a, 0x00000014, 0x0000000d, 0x00000010,
+    0x0004006f, 0x00000006, 0x00000015, 0x00000014, 0x00050050, 0x00000007, 0x00000016, 0x00000012, 0x00000015,
+    0x0003003e, 0x00000018, 0x00000016, 0x0005008e, 0x00000007, 0x00000024, 0x00000016, 0x00000023, 0x00050083,
+    0x00000007, 0x00000027, 0x00000024, 0x0000002e, 0x00050051, 0x00000006, 0x00000029, 0x00000027, 0x00000000,
+    0x00050051, 0x00000006, 0x0000002a, 0x00000027, 0x00000001, 0x00070050, 0x0000001a, 0x0000002b, 0x00000029,
+    0x0000002a, 0x00000028, 0x00000025, 0x00050041, 0x0000002c, 0x0000002d, 0x00000020, 0x00000021, 0x0003003e,
+    0x0000002d, 0x0000002b, 0x000100fd, 0x00010038,
+};
+
+// The picture (tools/shaders/present/present.frag, kFragment) and the touch controls drawn over it, a quad per circle
+// (overlay.vert and overlay.frag, kOverlayVertex and kOverlayFragment).
+#include "nvn_present_spirv.inc"
+
+constexpr size_t kOverlayMax = 48;  // Overlay.shape[48] in tools/shaders/present/overlay.glsl
+
+// The labels' 5x7 glyphs, Overlay.font in overlay.glsl (a uniform block: a constant array indexed per pixel was slow on
+// the Adreno 610). One row per entry, bit 4 = the left column: 0 none, 1 A, 2 B, 3 X, 4 Y, 5 L, 6 R, 7 Z, 8 +, 9 -,
+// 10 up, 11 down, 12 left, 13 right, 14 3, 15..24 the digits 0..9 (the FPS counter).
+const uint32_t kFont[25 * 7] = {
+    0x00u, 0x00u, 0x00u, 0x00u, 0x00u, 0x00u, 0x00u,
+    0x0Eu, 0x11u, 0x11u, 0x1Fu, 0x11u, 0x11u, 0x11u,
+    0x1Eu, 0x11u, 0x11u, 0x1Eu, 0x11u, 0x11u, 0x1Eu,
+    0x11u, 0x11u, 0x0Au, 0x04u, 0x0Au, 0x11u, 0x11u,
+    0x11u, 0x11u, 0x0Au, 0x04u, 0x04u, 0x04u, 0x04u,
+    0x10u, 0x10u, 0x10u, 0x10u, 0x10u, 0x10u, 0x1Fu,
+    0x1Eu, 0x11u, 0x11u, 0x1Eu, 0x14u, 0x12u, 0x11u,
+    0x1Fu, 0x01u, 0x02u, 0x04u, 0x08u, 0x10u, 0x1Fu,
+    0x00u, 0x04u, 0x04u, 0x1Fu, 0x04u, 0x04u, 0x00u,
+    0x00u, 0x00u, 0x00u, 0x1Fu, 0x00u, 0x00u, 0x00u,
+    0x00u, 0x00u, 0x04u, 0x0Eu, 0x1Fu, 0x00u, 0x00u,
+    0x00u, 0x00u, 0x1Fu, 0x0Eu, 0x04u, 0x00u, 0x00u,
+    0x00u, 0x02u, 0x06u, 0x0Eu, 0x06u, 0x02u, 0x00u,
+    0x00u, 0x08u, 0x0Cu, 0x0Eu, 0x0Cu, 0x08u, 0x00u,
+    0x1Eu, 0x01u, 0x01u, 0x0Eu, 0x01u, 0x01u, 0x1Eu,
+    0x0Eu, 0x11u, 0x13u, 0x15u, 0x19u, 0x11u, 0x0Eu,
+    0x04u, 0x0Cu, 0x04u, 0x04u, 0x04u, 0x04u, 0x0Eu,
+    0x0Eu, 0x11u, 0x01u, 0x02u, 0x04u, 0x08u, 0x1Fu,
+    0x1Fu, 0x02u, 0x04u, 0x02u, 0x01u, 0x11u, 0x0Eu,
+    0x02u, 0x06u, 0x0Au, 0x12u, 0x1Fu, 0x02u, 0x02u,
+    0x1Fu, 0x10u, 0x1Eu, 0x01u, 0x01u, 0x11u, 0x0Eu,
+    0x06u, 0x08u, 0x10u, 0x1Eu, 0x11u, 0x11u, 0x0Eu,
+    0x1Fu, 0x01u, 0x02u, 0x04u, 0x08u, 0x08u, 0x08u,
+    0x0Eu, 0x11u, 0x11u, 0x0Eu, 0x11u, 0x11u, 0x0Eu,
+    0x0Eu, 0x11u, 0x11u, 0x0Fu, 0x01u, 0x02u, 0x0Cu
+};
+constexpr size_t kFontWords = 44 * 4;  // uvec4 font[44]
+constexpr size_t kCursorWords = 32 * 50 / 4;  // uvec4 cursor[400], four RGBA8 pixels per word
+constexpr size_t kMaskOffset = 16 * kOverlayMax + 4 * kFontWords + 16 * kCursorWords;
+constexpr size_t kOverlayBytes = kMaskOffset + 8192;  // gamepad or keyboard mask set
+static_assert(kOverlayBytes <= 16384);
+constexpr VkShaderStageFlags kPushStages = VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT;
+
+struct Push {
+    float rot[4], off[4], box[4], crop[4], post[4];
+};
+
+#include "nvn_fsr_spirv.inc"
+
+struct Pass {
+    VkFormat format = VK_FORMAT_UNDEFINED;
+    VkRenderPass render_pass = VK_NULL_HANDLE;
+    VkDescriptorSetLayout set_layout = VK_NULL_HANDLE;
+    VkPipelineLayout layout = VK_NULL_HANDLE;
+    VkPipeline pipeline = VK_NULL_HANDLE, overlay = VK_NULL_HANDLE;
+    VkSampler sampler = VK_NULL_HANDLE;
+    std::vector<VkImageView> views;
+    std::vector<VkFramebuffer> framebuffers;
+    VkExtent2D extent{};
+    VkSurfaceTransformFlagBitsKHR transform = VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR;
+    bool failed = false;
+    // Single-pass Mobile FSR 1 (NX_FSR=1), fast 5-tap CAS (NX_CAS=1), and Mobile FXAA (NX_FXAA=1).
+    VkPipeline rcas = VK_NULL_HANDLE;
+    VkPipeline cas = VK_NULL_HANDLE;
+    VkPipeline fxaa = VK_NULL_HANDLE;
+    bool fsr_logged = false;
+    bool enhance_logged = false;
+    bool cfg_fsr = false;
+    bool cfg_cas = false;
+    bool cfg_fxaa = false;
+    int cfg_color = 0;
+    float cfg_cas_strength = 0.72f;
+    float cfg_fsr_sharp = 0.2f;
+    struct PresentSetEntry {
+        uint64_t epoch = 0;
+        VkImageView view = VK_NULL_HANDLE;
+        VkBuffer ubo_buf = VK_NULL_HANDLE;
+        VkDescriptorSet set = VK_NULL_HANDLE;
+    };
+    PresentSetEntry set_cache[8] = {};
+    uint32_t set_cache_next = 0;
+} g;
+
+bool read_fsr_env() {
+    const char* e = std::getenv("NX_FSR");
+    return e && e[0] == '1';
+}
+
+bool read_cas_env() {
+    const char* e = std::getenv("NX_CAS");
+    return e && e[0] == '1';
+}
+
+float read_cas_strength_env() {
+    const char* e = std::getenv("NX_CAS_STRENGTH");
+    return e ? std::clamp(float(std::atof(e)), 0.0f, 1.0f) : 0.72f;
+}
+
+bool read_fxaa_env() {
+    const char* e = std::getenv("NX_FXAA");
+    return e && e[0] == '1';
+}
+
+int read_color_profile_env() {  // 0 = default, 1 = vivid, 2 = p5 pop
+    const char* e = std::getenv("NX_COLOR_PROFILE");
+    if (!e || !e[0] || e[0] == '0' || std::strcmp(e, "default") == 0) return 0;
+    if (e[0] == '2' || std::strcmp(e, "pop") == 0) return 2;
+    if (e[0] == '1' || std::strcmp(e, "vivid") == 0) return 1;
+    return 0;
+}
+
+float read_fsr_sharpness_env() {  // stops of sharpening: 0 the most, 2 none (FSR's own default is 0.2)
+    const char* e = std::getenv("NX_FSR_SHARP");
+    return e ? std::max(0.0f, std::min(2.0f, float(std::atof(e)))) : 0.2f;
+}
+
+void refresh_present_config() {
+    g.cfg_fsr = read_fsr_env();
+    g.cfg_cas = read_cas_env();
+    g.cfg_fxaa = read_fxaa_env();
+    g.cfg_color = read_color_profile_env();
+    g.cfg_cas_strength = read_cas_strength_env();
+    g.cfg_fsr_sharp = read_fsr_sharpness_env();
+    g.fsr_logged = false;
+    g.enhance_logged = false;
+    sampler_refresh_config();
+    draw_refresh_config();
+    pipeline_refresh_config();
+}
+
+bool fsr_on() { return g.cfg_fsr; }
+bool cas_on() { return g.cfg_cas; }
+float cas_strength() { return g.cfg_cas_strength; }
+bool fxaa_on() { return g.cfg_fxaa; }
+int color_profile() { return g.cfg_color; }
+float fsr_sharpness() { return g.cfg_fsr_sharp; }
+
+VkShaderModule module(const uint32_t* code, size_t bytes) {
+    VkShaderModuleCreateInfo ci{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
+    ci.codeSize = bytes;
+    ci.pCode = code;
+    VkShaderModule m = VK_NULL_HANDLE;
+    p_vkCreateShaderModule(vk_device(), &ci, nullptr, &m);
+    return m;
+}
+
+void destroy_targets() {
+    VkDevice d = vk_device();
+    for (VkFramebuffer f : g.framebuffers) p_vkDestroyFramebuffer(d, f, nullptr);
+    for (VkImageView v : g.views) p_vkDestroyImageView(d, v, nullptr);
+    g.framebuffers.clear(), g.views.clear();
+    std::memset(g.set_cache, 0, sizeof g.set_cache);
+    g.set_cache_next = 0;
+}
+
+VkDescriptorSet get_present_set(VkImageView view, VkBuffer ubo_buf) {
+    const uint64_t ep = async_gpu() ? frame_descriptor_epoch(false) : 0;
+    if (ep) {
+        for (const auto& c : g.set_cache) {
+            if (c.epoch == ep && c.view == view && c.ubo_buf == ubo_buf && c.set != VK_NULL_HANDLE)
+                return c.set;
+        }
+    }
+    VkDescriptorSet set = descriptor_set(g.set_layout);
+    if (!set) return VK_NULL_HANDLE;
+    VkDescriptorImageInfo ii{g.sampler, view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+    VkDescriptorBufferInfo bi{ubo_buf, 0, kOverlayBytes};
+    VkWriteDescriptorSet w[2] = {{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET}, {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET}};
+    w[0].dstSet = set, w[0].descriptorCount = 1, w[0].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+    w[0].pImageInfo = &ii;
+    w[1].dstSet = set, w[1].dstBinding = 1, w[1].descriptorCount = 1, w[1].descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC;
+    w[1].pBufferInfo = &bi;
+    p_vkUpdateDescriptorSets(vk_device(), 2, w, 0, nullptr);
+    if (ep) {
+        g.set_cache[g.set_cache_next & 7] = {ep, view, ubo_buf, set};
+        g.set_cache_next++;
+    }
+    return set;
+}
+
+// A full-target triangle drawn with the fragment shader `code` in render pass `pass` (g.layout). With `vertex`: that
+// vertex shader instead, a triangle strip, blended as overlay.frag wants (colour ONE + SRC_ALPHA, alpha kept).
+bool build_pipeline(VkRenderPass pass, const uint32_t* code, size_t bytes, VkPipeline* out,
+                    const uint32_t* vertex = nullptr, size_t vertex_bytes = 0) {
+    VkDevice d = vk_device();
+    VkShaderModule vs = vertex ? module(vertex, vertex_bytes) : module(kVertex, sizeof kVertex);
+    VkShaderModule fs = module(code, bytes);
+    VkPipelineShaderStageCreateInfo stages[2] = {{VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO},
+                                                 {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO}};
+    stages[0].stage = VK_SHADER_STAGE_VERTEX_BIT, stages[0].module = vs, stages[0].pName = "main";
+    stages[1].stage = VK_SHADER_STAGE_FRAGMENT_BIT, stages[1].module = fs, stages[1].pName = "main";
+    VkPipelineVertexInputStateCreateInfo vin{VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO};
+    VkPipelineInputAssemblyStateCreateInfo ia{VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO};
+    ia.topology = vertex ? VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP : VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
+    VkPipelineViewportStateCreateInfo vp{VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO};
+    vp.viewportCount = vp.scissorCount = 1;
+    VkPipelineRasterizationStateCreateInfo rs{VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO};
+    rs.polygonMode = VK_POLYGON_MODE_FILL, rs.cullMode = VK_CULL_MODE_NONE, rs.lineWidth = 1;
+    VkPipelineMultisampleStateCreateInfo ms{VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO};
+    ms.rasterizationSamples = VK_SAMPLE_COUNT_1_BIT;
+    VkPipelineColorBlendAttachmentState blend{};
+    blend.colorWriteMask = 0xF;
+    if (vertex) {
+        blend.blendEnable = VK_TRUE;
+        blend.srcColorBlendFactor = VK_BLEND_FACTOR_ONE, blend.dstColorBlendFactor = VK_BLEND_FACTOR_SRC_ALPHA;
+        blend.colorBlendOp = VK_BLEND_OP_ADD;
+        blend.srcAlphaBlendFactor = VK_BLEND_FACTOR_ZERO, blend.dstAlphaBlendFactor = VK_BLEND_FACTOR_ONE;
+        blend.alphaBlendOp = VK_BLEND_OP_ADD;
+    }
+    VkPipelineColorBlendStateCreateInfo cb{VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO};
+    cb.attachmentCount = 1, cb.pAttachments = &blend;
+    VkDynamicState dyn[2] = {VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR};
+    VkPipelineDynamicStateCreateInfo ds{VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO};
+    ds.dynamicStateCount = 2, ds.pDynamicStates = dyn;
+    VkGraphicsPipelineCreateInfo gp{VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO};
+    gp.stageCount = 2, gp.pStages = stages;
+    gp.pVertexInputState = &vin, gp.pInputAssemblyState = &ia, gp.pViewportState = &vp;
+    gp.pRasterizationState = &rs, gp.pMultisampleState = &ms, gp.pColorBlendState = &cb, gp.pDynamicState = &ds;
+    gp.layout = g.layout, gp.renderPass = pass;
+    VkResult r = p_vkCreateGraphicsPipelines(d, pipeline_cache(), 1, &gp, nullptr, out);
+    p_vkDestroyShaderModule(d, vs, nullptr);
+    p_vkDestroyShaderModule(d, fs, nullptr);
+    return r == VK_SUCCESS;
+}
+
+// Single-pass Mobile FSR 1.0 pipeline (built directly on g.render_pass; no intermediate RGBA16F pass needed).
+bool make_fsr() {
+    return build_pipeline(g.render_pass, kRcas, sizeof kRcas, &g.rcas);
+}
+
+bool make_pipeline(VkFormat format) {
+    VkDevice d = vk_device();
+    VkAttachmentDescription color{};
+    color.format = format;
+    color.samples = VK_SAMPLE_COUNT_1_BIT;
+    color.loadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;  // every pixel is written
+    color.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+    color.stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
+    color.stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
+    color.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+    color.finalLayout = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR;
+    VkAttachmentReference ref{0, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL};
+    VkSubpassDescription sub{};
+    sub.pipelineBindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS;
+    sub.colorAttachmentCount = 1;
+    sub.pColorAttachments = &ref;
+    VkSubpassDependency dep{};
+    dep.srcSubpass = VK_SUBPASS_EXTERNAL;
+    dep.srcStageMask = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
+    dep.dstStageMask = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
+    dep.dstAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
+    VkRenderPassCreateInfo rpi{VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO};
+    rpi.attachmentCount = 1, rpi.pAttachments = &color;
+    rpi.subpassCount = 1, rpi.pSubpasses = &sub;
+    rpi.dependencyCount = 1, rpi.pDependencies = &dep;
+    if (p_vkCreateRenderPass(d, &rpi, nullptr, &g.render_pass) != VK_SUCCESS) return false;
+
+    VkSamplerCreateInfo si{VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO};
+    si.magFilter = si.minFilter = VK_FILTER_LINEAR;
+    si.addressModeU = si.addressModeV = si.addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+    if (p_vkCreateSampler(d, &si, nullptr, &g.sampler) != VK_SUCCESS) return false;
+    VkDescriptorSetLayoutBinding b[2] = {
+        {0, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, &g.sampler},
+        {1, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC, 1, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, nullptr}};
+    VkDescriptorSetLayoutCreateInfo dli{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
+    dli.bindingCount = 2, dli.pBindings = b;
+    if (p_vkCreateDescriptorSetLayout(d, &dli, nullptr, &g.set_layout) != VK_SUCCESS) return false;
+    VkPushConstantRange push{kPushStages, 0, sizeof(Push)};
+    VkPipelineLayoutCreateInfo pli{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
+    pli.setLayoutCount = 1, pli.pSetLayouts = &g.set_layout;
+    pli.pushConstantRangeCount = 1, pli.pPushConstantRanges = &push;
+    if (p_vkCreatePipelineLayout(d, &pli, nullptr, &g.layout) != VK_SUCCESS) return false;
+
+    VkResult ok = build_pipeline(g.render_pass, kFragment, sizeof kFragment, &g.pipeline) ? VK_SUCCESS : VK_ERROR_UNKNOWN;
+    if (ok == VK_SUCCESS && !build_pipeline(g.render_pass, kOverlayFragment, sizeof kOverlayFragment, &g.overlay,
+                                            kOverlayVertex, sizeof kOverlayVertex)) {
+        log("nvn/vk: touch controls pipeline unavailable: they are not drawn");
+        g.overlay = VK_NULL_HANDLE;
+    }
+    if (ok == VK_SUCCESS && fsr_on() && !make_fsr()) log("nvn/vk: FSR unavailable: plain scaling");
+    if (ok == VK_SUCCESS && cas_on() && !fxaa_on() && !build_pipeline(g.render_pass, kCas, sizeof kCas, &g.cas))
+        log("nvn/vk: CAS unavailable: plain scaling");
+    if (ok == VK_SUCCESS && fxaa_on() && !build_pipeline(g.render_pass, kFxaa, sizeof kFxaa, &g.fxaa))
+        log("nvn/vk: FXAA unavailable: plain scaling");
+    g.format = format;
+    return ok == VK_SUCCESS;
+}
+
+}  // namespace
+
+bool present_pass_wanted() {
+    static const bool on = [] {
+        const char* e = std::getenv("NX_PRESENT_PASS");
+#if defined(__ANDROID__)
+        return !e || e[0] != '0';
+#else
+        return (e && e[0] == '1') || fsr_on();  // FSR is a pass of this one
+#endif
+    }();
+    return on;
+}
+
+void present_pass_release() { destroy_targets(); }  // before the swapchain whose images they view is destroyed
+bool present_pass_failed() { return g.failed; }
+
+bool present_pass_targets(VkFormat format, const std::vector<VkImage>& images, VkExtent2D extent,
+                          VkSurfaceTransformFlagBitsKHR transform) {
+    if (!present_pass_wanted() || g.failed) return false;
+    destroy_targets();
+    if (g.format != format && g.pipeline) {  // a new swapchain format: a new render pass and pipeline
+        VkDevice d = vk_device();
+        p_vkDestroyPipeline(d, g.pipeline, nullptr);
+        if (g.overlay) p_vkDestroyPipeline(d, g.overlay, nullptr);
+        p_vkDestroyRenderPass(d, g.render_pass, nullptr);
+        g.pipeline = g.overlay = VK_NULL_HANDLE, g.render_pass = VK_NULL_HANDLE;
+        if (g.rcas) p_vkDestroyPipeline(d, g.rcas, nullptr);
+        if (g.cas) p_vkDestroyPipeline(d, g.cas, nullptr);
+        if (g.fxaa) p_vkDestroyPipeline(d, g.fxaa, nullptr);
+        g.rcas = g.cas = g.fxaa = VK_NULL_HANDLE;
+    }
+    refresh_present_config();
+    if (!g.pipeline && !make_pipeline(format)) {
+        log("nvn/vk: present pass unavailable: frames are blitted");
+        g.failed = true;
+        return false;
+    }
+    // Lazily build newly toggled enhancement pipelines when relaunching in the same process.
+    if (g.render_pass) {
+        if (fsr_on() && !g.rcas) make_fsr();
+        if (cas_on() && !fxaa_on() && !g.cas) build_pipeline(g.render_pass, kCas, sizeof kCas, &g.cas);
+        if (fxaa_on() && !g.fxaa) build_pipeline(g.render_pass, kFxaa, sizeof kFxaa, &g.fxaa);
+    }
+    VkDevice d = vk_device();
+    for (VkImage img : images) {
+        VkImageViewCreateInfo vi{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
+        vi.image = img, vi.viewType = VK_IMAGE_VIEW_TYPE_2D, vi.format = format;
+        vi.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+        VkImageView v = VK_NULL_HANDLE;
+        p_vkCreateImageView(d, &vi, nullptr, &v);
+        g.views.push_back(v);
+        VkFramebufferCreateInfo fi{VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO};
+        fi.renderPass = g.render_pass, fi.attachmentCount = 1, fi.pAttachments = &v;
+        fi.width = extent.width, fi.height = extent.height, fi.layers = 1;
+        VkFramebuffer fb = VK_NULL_HANDLE;
+        if (p_vkCreateFramebuffer(d, &fi, nullptr, &fb) != VK_SUCCESS) return false;
+        g.framebuffers.push_back(fb);
+    }
+    g.extent = extent, g.transform = transform;
+    return true;
+}
+
+bool present_pass_record(VkCommandBuffer cb, GpuImage& src, const int32_t* crop, uint32_t index, uint64_t frame_id) {
+    if (!g.pipeline || index >= g.framebuffers.size() || !src.view || src.levels != 1 || src.layers != 1 ||
+        src.view_type != VK_IMAGE_VIEW_TYPE_2D || !(src.aspect & VK_IMAGE_ASPECT_COLOR_BIT))
+        return false;
+    transition(cb, src, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+
+    Push p{};
+    // Host uv -> upright uv, undoing the clockwise turn the display applies (as vk_present.cpp).
+    static const float kRot[4][6] = {{1, 0, 0, 1, 0, 0}, {0, -1, 1, 0, 0, 1}, {-1, 0, 0, -1, 1, 1}, {0, 1, -1, 0, 1, 0}};
+    int r = g.transform == VK_SURFACE_TRANSFORM_ROTATE_90_BIT_KHR    ? 1
+            : g.transform == VK_SURFACE_TRANSFORM_ROTATE_180_BIT_KHR ? 2
+            : g.transform == VK_SURFACE_TRANSFORM_ROTATE_270_BIT_KHR ? 3
+                                                                     : 0;
+    std::memcpy(p.rot, kRot[r], 4 * sizeof(float));
+    p.off[0] = kRot[r][4], p.off[1] = kRot[r][5];
+    // The part of the texture shown (nvnWindowSetCrop), fit into the upright target keeping its aspect.
+    float cx = 0, cy = 0, cw = float(src.width), ch = float(src.height);
+    if (crop && crop[2] > 0 && crop[3] > 0 && crop[0] + crop[2] <= int32_t(src.width) &&
+        crop[1] + crop[3] <= int32_t(src.height))
+        cx = float(crop[0]), cy = float(crop[1]), cw = float(crop[2]), ch = float(crop[3]);
+    p.crop[0] = cx / float(src.width), p.crop[1] = cy / float(src.height);
+    p.crop[2] = cw / float(src.width), p.crop[3] = ch / float(src.height);
+    bool sideways = r == 1 || r == 3;
+    float tw = float(sideways ? g.extent.height : g.extent.width), th = float(sideways ? g.extent.width : g.extent.height);
+    float bw = 1.0f, bh = 1.0f;
+    const char* stretch_env = std::getenv("NX_STRETCH");
+    bool stretch = stretch_env && (stretch_env[0] == '1' || std::strcmp(stretch_env, "true") == 0);
+    if (stretch) {
+        p.box[0] = 0.0f, p.box[1] = 0.0f, p.box[2] = 1.0f, p.box[3] = 1.0f;
+    } else {
+        float scale = std::min(tw / cw, th / ch);
+        bw = cw * scale / tw, bh = ch * scale / th;
+        p.box[0] = (1 - bw) / 2, p.box[1] = (1 - bh) / 2, p.box[2] = bw, p.box[3] = bh;
+    }
+    // The touch controls (platform_android_input.cpp), in upright uv; none elsewhere.
+    constexpr size_t capacity = 144;
+    plat::OverlayShape shapes[capacity];
+    size_t count = plat::touch_overlay(shapes, capacity);
+    // NX_SHOW_FPS=1 (the launcher's FPS counter, off by default): presents over the last second, top left.
+    // Read this live because PauseActivity can change the FPS monitor while the runtime is already running.
+    const char* show_fps = std::getenv("NX_SHOW_FPS");
+    if (show_fps && show_fps[0] == '1' && count < capacity) {
+        static uint64_t t0 = plat::monotonic_ns(), frames = 0;
+        static uint32_t fps = 0;
+        uint64_t now = plat::monotonic_ns();
+        frames++;
+        if (now - t0 >= 1'000'000'000ull) fps = uint32_t((frames * 1'000'000'000ull + (now - t0) / 2) / (now - t0)), frames = 0, t0 = now;
+        uint32_t v = std::min<uint32_t>(fps, 99);
+        uint32_t label = (plat::kGlyphDigit0 + v / 10) | (plat::kGlyphDigit0 + v % 10) << 5;
+        shapes[count++] = {0.20f, 0.05f, 0.035f, 0.0f, label};
+    }
+    const char* frame_id_env = std::getenv("NX_DEBUG_FRAME_ID");
+    if (frame_id_env && frame_id_env[0] == '1' && count + 2 <= capacity) {
+        const uint32_t n = uint32_t(frame_id % 10000);
+        const uint32_t hi = n / 100, lo = n % 100;
+        shapes[count++] = {0.035f, 0.035f, 0.03f, 0.0f,
+                           plat::kGlyphDigit0 + hi / 10 | (plat::kGlyphDigit0 + hi % 10) << 5};
+        shapes[count++] = {0.105f, 0.035f, 0.03f, 0.0f,
+                           plat::kGlyphDigit0 + lo / 10 | (plat::kGlyphDigit0 + lo % 10) << 5};
+    }
+    // The set is cached per (descriptor epoch, view, upload buffer) while dynamic UBO offsets change per frame.
+    struct Batch { VkDescriptorSet set; uint32_t offset, size; };
+    // Nine artwork pages plus at most two overflow batches (144 shapes, 48 per block).
+    Batch batches[12]{};
+    unsigned used = 0;
+    bool drawn[capacity]{};
+    size_t left = count;
+    do {
+        unsigned page = 0;
+        for (size_t i=0; i<count; ++i) {
+            if (!drawn[i] && shapes[i].label>=1024) {
+                page = (shapes[i].label-1024) / 64;
+                break;
+            }
+        }
+        Upload ubo = upload_alloc(kOverlayBytes, 256);
+        auto& batch = batches[used++];
+        batch.set = get_present_set(src.view, ubo.buffer);
+        if (!batch.set) return false;
+        batch.offset = uint32_t(ubo.offset);
+        if (!count) break;
+        std::memset(ubo.ptr, 0, kOverlayBytes);
+        std::memcpy(static_cast<uint8_t*>(ubo.ptr) + 16 * kOverlayMax, kFont, sizeof kFont);
+        if (const auto* masks = plat::touch_icons(page)) {
+            std::memcpy(static_cast<uint8_t*>(ubo.ptr) + kMaskOffset, masks, 8192);
+        }
+        std::memcpy(static_cast<uint8_t*>(ubo.ptr) + 16 * kOverlayMax + 4 * kFontWords,
+                    kMouseCursorRgba, sizeof kMouseCursorRgba);
+        auto* dst = reinterpret_cast<float*>(ubo.ptr);
+        for (size_t i=0; i<count && batch.size<kOverlayMax; ++i) {
+            if (drawn[i]) continue;
+            const auto& shape = shapes[i];
+            unsigned label = shape.label;
+            if (label>=1024) {
+                if ((label-1024)/64 != page) continue;
+                // Extra keyboard pages reuse the original keyboard shader's SDF cells.
+                if (page>=5) label=1024+4*64+(label&63);
+            }
+            const auto j = 4*batch.size++;
+            dst[j]=shape.x;
+            dst[j+1]=shape.y;
+            dst[j+2]=shape.r;
+            dst[j+3]=std::clamp(shape.alpha,0.0f,1.0f)+4.0f*float(label);
+            drawn[i]=true;
+            --left;
+        }
+    } while (left);
+    auto set = batches[0].set;
+    auto dyn_off = batches[0].offset;
+    p.off[3] = tw / th;
+
+    // Single-pass Mobile FSR 1.0, fast 5-tap CAS, Mobile FXAA, and 0-cost Color Profile grading.
+    uint32_t out_w = uint32_t(bw * tw + 0.5f), out_h = uint32_t(bh * th + 0.5f);
+    const bool use_fsr = fsr_on() && g.rcas != VK_NULL_HANDLE && out_w > cw * 1.01f && out_h > ch * 1.01f;
+    const bool use_fxaa = !use_fsr && fxaa_on() && g.fxaa != VK_NULL_HANDLE;
+    const bool use_cas = !use_fsr && !use_fxaa && cas_on() && g.cas != VK_NULL_HANDLE;
+    const int cprof = color_profile();
+    p.off[2] = std::exp2(-fsr_sharpness());
+    p.post[0] = cas_on() ? cas_strength() : 0.0f;
+    p.post[1] = (cprof == 2) ? 0.55f : (cprof == 1 ? 0.40f : 0.0f);
+    p.post[2] = (cprof == 2) ? 0.42f : (cprof == 1 ? 0.20f : 0.0f);
+    p.post[3] = (cprof == 2) ? 1.0f : 0.0f;
+    if (use_fsr && !g.fsr_logged) {
+        log("nvn/vk: FSR 1 (single-pass mobile): %.0fx%.0f -> %ux%u (sharpness %.2f stops, color=%d)",
+            cw, ch, out_w, out_h, fsr_sharpness(), cprof);
+        g.fsr_logged = true;
+    } else if (fsr_on() && g.rcas != VK_NULL_HANDLE && !g.fsr_logged) {
+        log("nvn/vk: FSR 1 skipped (not upscaling: %.0fx%.0f -> %ux%u)", cw, ch, out_w, out_h);
+        g.fsr_logged = true;
+    }
+    if (!g.enhance_logged && (use_fxaa || use_cas || cprof > 0)) {
+        log("nvn/vk: present enhance active (fxaa=%d, cas=%d [%.2f], color=%d)",
+            int(use_fxaa), int(cas_on()), p.post[0], cprof);
+        g.enhance_logged = true;
+    }
+
+    VkPipeline active_pipe = use_fsr ? g.rcas : (use_fxaa ? g.fxaa : (use_cas ? g.cas : g.pipeline));
+
+    VkRenderPassBeginInfo rb{VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO};
+    rb.renderPass = g.render_pass, rb.framebuffer = g.framebuffers[index], rb.renderArea = {{0, 0}, g.extent};
+    p_vkCmdBeginRenderPass(cb, &rb, VK_SUBPASS_CONTENTS_INLINE);
+    VkViewport v{0, 0, float(g.extent.width), float(g.extent.height), 0, 1};
+    VkRect2D sc{{0, 0}, g.extent};
+    p_vkCmdSetViewport(cb, 0, 1, &v);
+    p_vkCmdSetScissor(cb, 0, 1, &sc);
+    p_vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, active_pipe);
+    p_vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, g.layout, 0, 1, &set, 1, &dyn_off);
+    p_vkCmdPushConstants(cb, g.layout, kPushStages, 0, sizeof p, &p);
+    p_vkCmdDraw(cb, 3, 1, 0, 0);
+    if (count && g.overlay) {  // the touch controls: a quad per circle, blended over the picture (overlay.frag)
+        p_vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, g.overlay);
+        for (unsigned i=0; i<used; ++i) {
+            const auto& batch=batches[i];
+            if (i) p_vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, g.layout, 0, 1, &batch.set, 1, &batch.offset);
+            p_vkCmdDraw(cb, 4, batch.size, 0, 0);
+        }
+    }
+    p_vkCmdEndRenderPass(cb);
+    return true;
+}
+
+// NX_PRESENT_TEST=<w>x<h>[:<90|180|270>] (headless, with NX_DUMP_FRAMES): the pass draws into an offscreen image
+// of that size and transform, and that image is dumped in place of the window texture. It checks the rotation, the
+// fit and the alpha without a phone (a Galaxy S23 held sideways: 1080x2340:90).
+GpuImage* present_pass_test_target() {
+    static GpuImage img;
+    static bool tried = false;
+    if (tried) return img.image ? &img : nullptr;
+    tried = true;
+    const char* e = std::getenv("NX_PRESENT_TEST");
+    uint32_t w = 0, h = 0, deg = 0;
+    if (!e || std::sscanf(e, "%ux%u:%u", &w, &h, &deg) < 2 || !w || !h) return nullptr;
+    VkDevice d = vk_device();
+    VkImageCreateInfo ci{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
+    ci.imageType = VK_IMAGE_TYPE_2D, ci.format = VK_FORMAT_R8G8B8A8_UNORM, ci.extent = {w, h, 1};
+    ci.mipLevels = 1, ci.arrayLayers = 1, ci.samples = VK_SAMPLE_COUNT_1_BIT, ci.tiling = VK_IMAGE_TILING_OPTIMAL;
+    ci.usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
+    if (p_vkCreateImage(d, &ci, nullptr, &img.image) != VK_SUCCESS) return nullptr;
+    VkMemoryRequirements req{};
+    p_vkGetImageMemoryRequirements(d, img.image, &req);
+    VkMemoryAllocateInfo ai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
+    ai.allocationSize = req.size, ai.memoryTypeIndex = memory_type(req.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+    p_vkAllocateMemory(d, &ai, nullptr, &img.memory);
+    p_vkBindImageMemory(d, img.image, img.memory, 0);
+    img.format = VK_FORMAT_R8G8B8A8_UNORM, img.width = w, img.height = h;
+    VkSurfaceTransformFlagBitsKHR t = deg == 90    ? VK_SURFACE_TRANSFORM_ROTATE_90_BIT_KHR
+                                      : deg == 180 ? VK_SURFACE_TRANSFORM_ROTATE_180_BIT_KHR
+                                      : deg == 270 ? VK_SURFACE_TRANSFORM_ROTATE_270_BIT_KHR
+                                                   : VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR;
+    if (!present_pass_targets(img.format, {img.image}, {w, h}, t)) {
+        log("nvn/vk: present test: the pass is off (NX_PRESENT_PASS=1)");
+        return nullptr;
+    }
+    log("nvn/vk: present test: %ux%u, turned %u degrees", w, h, deg);
+    return &img;
+}
+
+}  // namespace nx::nvn

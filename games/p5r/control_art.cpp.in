@@ -1,0 +1,15 @@
+// The five contiguous mask sets use PromptStyle order.
+asm(R"(
+    .pushsection .rodata
+    .balign 16
+    .global p5r_control_masks
+    .hidden p5r_control_masks
+p5r_control_masks:
+    .incbin "@control_dir@/switch.bin"
+    .incbin "@control_dir@/xbox.bin"
+    .incbin "@control_dir@/ps4.bin"
+    .incbin "@control_dir@/ps5.bin"
+    .incbin "@control_dir@/keyboard.bin"
+    .incbin "@control_dir@/keyboard-extra.bin"
+    .popsection
+)");
