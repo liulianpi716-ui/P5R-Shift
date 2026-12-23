@@ -816,7 +816,7 @@ public class Launcher extends Activity {
             });
         }
         registerUpdateDownloadReceiver();
-        checkForUpdatesOnLaunch();
+        if ("io.github.liulianpi716.p5rshift".equals(getPackageName())) checkForUpdatesOnLaunch();
         // 首次启动也要试一次自动锁定：此时若权限已给，就直接省掉手动选文件那两步。
         autoLockIfPossible();
         launchDirectSceneOnColdStart(state == null);
@@ -2065,7 +2065,7 @@ public class Launcher extends Activity {
                 t("Interfaz en chino simplificado y vibración táctil.", "Simplified Chinese interface and touch feedback."),
                 t("VER GITHUB", "OPEN GITHUB"),
                 v -> openCreditLink("https://github.com/qwqqvq123456/P5R-Android-Plus"), null, null, false);
-        addActionRow(list, "P5R Shift · liulianpi716-ui",
+        addActionRow(list, "P5RP · liulianpi716-ui",
                 t("Mantenimiento de esta versión.", "Maintainer of this edition."),
                 t("MI GITHUB", "MY GITHUB"),
                 v -> openCreditLink("https://github.com/liulianpi716-ui"), null, null, true);

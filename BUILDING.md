@@ -16,7 +16,7 @@ tar -xzf private/third_party/ryubing.tar.gz -C private/third_party/ryubing --str
 docker run --rm -v "$PWD:/src" -w /src mcr.microsoft.com/dotnet/sdk:10.0 sh games/p5r/tools/build_harness_android.sh
 ~~~
 
-确认生成了 private/build/spirv_harness_android/libspirvharness.so。可选的纯文字图标由安装了 Pillow 的 Python 执行 `python3 games/p5r/tools/make_text_icon.py private/p5r/icon` 生成。
+确认生成了 private/build/spirv_harness_android/libspirvharness.so。默认桌面图标位于 `games/p5r/icon/res`。
 
 ## 签名和打包
 
