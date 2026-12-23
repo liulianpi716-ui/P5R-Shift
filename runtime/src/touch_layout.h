@@ -43,6 +43,14 @@ constexpr float kStickRing = 0.12f;  // the stick ring's radius at rest, a fract
 // the touches of that half of the screen that miss the buttons.
 void touch_stick_rest(float& x, float& y, float& r);
 float touch_stick_opacity();
+struct StickZone {
+    int left=0, top=0, right=350, bottom=1000, fixed=0, show=0, travel=120;
+    bool custom=false;
+    bool contains(float x,float y) const {
+        return x*1000>=left && x*1000<=right && y*1000>=top && y*1000<=bottom;
+    }
+};
+const StickZone& stick_zone();
 bool touch_stick_side(float x);  // x (0..1 across the screen) is on the stick's half
 // What the left stick pushed nearly all the way also holds (Wonder: Y, dash), or 0.
 uint64_t touch_stick_full_button();

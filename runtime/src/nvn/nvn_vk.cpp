@@ -189,15 +189,20 @@ bool init() {
         plat::request_performance_profile();
 
     g_gipa = reinterpret_cast<void*>(gipa);
+#ifndef __ANDROID__
     if (!make_surface()) return false;
+#endif
 
     p_vkGetPhysicalDeviceQueueFamilyProperties(g_physical, &n, nullptr);
     std::vector<VkQueueFamilyProperties> families(n);
     p_vkGetPhysicalDeviceQueueFamilyProperties(g_physical, &n, families.data());
     g_family = UINT32_MAX;
     for (uint32_t k = 0; k < n; k++) {
-        VkBool32 present = VK_FALSE;
+        // Android guarantees presentation on every queue family. Create the surface on the presenting thread.
+        VkBool32 present = VK_TRUE;
+#ifndef __ANDROID__
         p_vkGetPhysicalDeviceSurfaceSupportKHR(g_physical, k, g_surface, &present);
+#endif
         if ((families[k].queueFlags & VK_QUEUE_GRAPHICS_BIT) && present) {
             g_family = k;
             break;
@@ -610,6 +615,7 @@ bool init() {
 // first. A new Android window (the app back from home or the lock screen) needs a new surface (gpu_present).
 void* g_window = nullptr;
 uint64_t g_window_gen = 0;
+bool g_surface_lost = false;
 bool make_surface() {
     if (g_surface) p_vkDestroySurfaceKHR(g_instance, g_surface, nullptr);
     if (g_window) plat::release_window(g_window);
@@ -645,7 +651,9 @@ bool make_swapchain() {
         g_swapchain = VK_NULL_HANDLE;
     }
     VkSurfaceCapabilitiesKHR caps{};
-    p_vkGetPhysicalDeviceSurfaceCapabilitiesKHR(g_physical, g_surface, &caps);
+    VkResult caps_result = p_vkGetPhysicalDeviceSurfaceCapabilitiesKHR(g_physical, g_surface, &caps);
+    if (caps_result == VK_ERROR_SURFACE_LOST_KHR) g_surface_lost = true;
+    if (caps_result != VK_SUCCESS) return false;
     VkExtent2D extent = caps.currentExtent;
     if (extent.width == UINT32_MAX) {
         uint32_t w = 0, h = 0;
@@ -709,7 +717,11 @@ bool make_swapchain() {
     static const char* const mode_names[] = {"IMMEDIATE", "MAILBOX", "FIFO", "FIFO_RELAXED"};
     log("nvn/vk: present mode %s (%u modes offered)", ci.presentMode <= 3 ? mode_names[ci.presentMode] : "?", modes_n);
     ci.clipped = VK_TRUE;
-    if (!check(p_vkCreateSwapchainKHR(g_device, &ci, nullptr, &g_swapchain), "vkCreateSwapchainKHR")) return false;
+    VkSwapchainKHR created = VK_NULL_HANDLE;
+    VkResult result = p_vkCreateSwapchainKHR(g_device, &ci, nullptr, &created);
+    if (result == VK_ERROR_SURFACE_LOST_KHR) g_surface_lost = true;
+    if (!check(result, "vkCreateSwapchainKHR")) return false;
+    g_swapchain = created;
     uint32_t n = 0;
     p_vkGetSwapchainImagesKHR(g_device, g_swapchain, &n, nullptr);
     g_sc_images.resize(n);
@@ -1113,13 +1125,16 @@ void gpu_present(uint64_t texture, const int32_t* crop, uint64_t origin_ns) {
     if (!async_gpu() || pipelined()) free_retired_images(async_gpu() ? frame_completed() : UINT64_MAX);
     if (plat::headless()) return present_headless(texture);
     if (plat::window_minimized()) return;
-    if (plat::window_generation() != g_window_gen) {  // Android: a new window after home or the lock screen
+    if (!g_surface) {
+        if (!make_surface()) return;
+    } else if (g_surface_lost || plat::window_generation() != g_window_gen) {  // Android: a new window after home or the lock screen
         if (async_gpu()) frame_wait_all();
         p_vkDeviceWaitIdle(g_device);
         present_pass_release();
         if (g_swapchain) p_vkDestroySwapchainKHR(g_device, g_swapchain, nullptr);
         g_swapchain = VK_NULL_HANDLE;
-        log("nvn/vk: new window: surface and swapchain re-made");
+        g_surface_lost = false;
+        log("nvn/vk: rebuilding window surface and swapchain");
         if (!make_surface()) return;
     }
     if (!g_swapchain && !make_swapchain()) return;
@@ -1129,6 +1144,10 @@ void gpu_present(uint64_t texture, const int32_t* crop, uint64_t origin_ns) {
     stages.mark(1);
     VkResult r = p_vkAcquireNextImageKHR(g_device, g_swapchain, UINT64_MAX, acquired, VK_NULL_HANDLE, &index);
     stages.mark(2);
+    if (r == VK_ERROR_SURFACE_LOST_KHR) {
+        g_surface_lost = true;
+        return;
+    }
     if (r == VK_ERROR_OUT_OF_DATE_KHR) {
         make_swapchain();
         return;
@@ -1256,6 +1275,10 @@ void gpu_present(uint64_t texture, const int32_t* crop, uint64_t origin_ns) {
     plat::frame_presented();  // cores, CPU time, present intervals (frame_stats.cpp)
     // SUBOPTIMAL re-makes the swapchain only when the surface size changed: Android returns it for every present when
     // the swapchain's transform is not the display's (a Galaxy S23 did for Hades), a rebuild per frame.
+    if (r == VK_ERROR_SURFACE_LOST_KHR) {
+        g_surface_lost = true;
+        return;
+    }
     bool remake = r == VK_ERROR_OUT_OF_DATE_KHR;
     if (r == VK_SUBOPTIMAL_KHR) {  // compared with what the swapchain was made from (its extent may be turned)
         VkSurfaceCapabilitiesKHR caps{};

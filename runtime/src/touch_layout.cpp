@@ -126,17 +126,31 @@ int env_int(const char* name, int fallback) {
 
 #ifdef NX_P5R
 struct Deck {
+    StickZone zone;
     std::vector<TouchButton> keys;
     TouchButton stick{};
 };
 const Deck& deck() {
     static const Deck saved = []() -> Deck {
         const char* text = std::getenv("NX_TOUCH_LAYOUT");
-        if (!text || std::strncmp(text, "v6|", 3)) return {};
+        if (!text || (std::strncmp(text, "v6|", 3) && std::strncmp(text, "v7|", 3))) return {};
         const char* start = std::strchr(text+3, '|');
         if (!start) return {};
         Deck d;
         std::string all(start+1);
+        if (text[1]=='7') {
+            auto split=all.find('|');
+            if (split==std::string::npos) return {};
+            auto& z=d.zone;
+            int n=0;
+            const char* data=all.c_str()+split+1;
+            if (std::sscanf(data,"%4d,%4d,%4d,%4d,%4d,%4d,%4d%n",&z.left,&z.top,&z.right,&z.bottom,
+                            &z.fixed,&z.show,&z.travel,&n)!=7 || data[n] || z.left<0 || z.top<0 ||
+                z.right>1000 || z.bottom>1000 || z.right-z.left<100 || z.bottom-z.top<150 ||
+                z.fixed<0 || z.fixed>1 || z.show<0 || z.show>2 || z.travel<50 || z.travel>240) return {};
+            z.custom=true;
+            all.resize(split);
+        }
         for (size_t pos=0; pos<all.size();) {
             const auto end = all.find(';',pos);
             const auto item = all.substr(pos,end-pos);
@@ -317,6 +331,15 @@ void touch_stick_rest(float& x, float& y, float& r) {
     if (touch_prompt_style() == Keycaps && !deck().stick.r) r = 0;
 #else
     if (touch_prompt_style() == Keycaps) r = 0;
+#endif
+}
+
+const StickZone& stick_zone() {
+#ifdef NX_P5R
+    return deck().zone;
+#else
+    static const StickZone defaults;
+    return defaults;
 #endif
 }
 

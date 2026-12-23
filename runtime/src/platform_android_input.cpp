@@ -83,6 +83,13 @@ bool on_stick(float x, float y, float w, float h) {
     touch_stick_rest(sx,sy,r);
     return r>0 && std::hypot((x-sx*w)/h, y/h-sy)<=r;
 }
+float stick_slop() {
+    static const float px = [] {
+        const char* value = std::getenv("NX_P5R_TOUCH_SLOP");
+        return value ? std::max(1.0f, float(std::atoi(value))) : 16.0f;
+    }();
+    return px;
+}
 bool keyboard_layout() { return touch_prompt_style() == Keycaps; }
 void keyboard_touch(int32_t id, const TouchButton* control) {
     if (control && control->key_slot < 0 && control->usage > 0 && control->usage < 256)
@@ -142,7 +149,7 @@ bool g_touch_mouse_has_baseline = false;
 float g_touch_mouse_down_x = 0.0f, g_touch_mouse_down_y = 0.0f;
 uint64_t g_touch_mouse_down_ns = 0;
 bool g_touch_mouse_dragged = false;
-enum Stick : uint8_t { kNoStick, kLeftStick, kRightStick };
+enum Stick : uint8_t { kNoStick, kLeftStick, kRightStick, kPendingStick };
 struct Touch {
     int32_t id;
     float x0, y0, x, y;
@@ -176,7 +183,7 @@ void touch_stick_prompt(Touch& t) {
         t.prompt_y = t.y0;
         t.prompt_position_set = true;
     }
-    const float radius = std::max(1.f, g_h * 0.12f);
+    const float radius = std::max(1.f, g_h * (stick_zone().travel / 1000.f));
     const float movement = std::hypot(t.x - t.prompt_x, t.y - t.prompt_y) / radius;
     if (movement < 0.08f) return;
     t.prompt_x = t.x;
@@ -793,18 +800,25 @@ int32_t on_input(android_app*, AInputEvent* e) {
                 g_touches.push_back({id, x, y, x, y, kNoStick, control->button, now});
                 g_touches.back().control = control;
                 haptic_tap();
-            } else if (
 #ifdef NX_P5R
-                       !keyboard_layout() &&
-#endif
-                       !g_touch_mouse_ui_open.load(std::memory_order_relaxed) &&
-                       (x / g_w < (1.0f - look_from)
-#ifdef NX_P5R
-                        || on_stick(x,y,g_w,g_h)
-#endif
-                        )) {
-                // Keep the left movement stick usable; the right half is reserved for mouse input.
+            } else if ([&] {
+                for (const auto& t : g_touches)
+                    if (t.stick == kLeftStick || t.stick == kPendingStick) return false;
+                if (stick_zone().custom) return stick_zone().contains(x/g_w,y/g_h);
+                if (on_stick(x, y, g_w, g_h)) return true;
+                if (x / g_w >= 1.0f - look_from) return false;
+                if (!g_touch_mouse_ui_open.load(std::memory_order_relaxed)) return true;
+                // A keyboard-only layout has no resting ring. Leave the top half for lists.
+                float sx, sy, sr;
+                touch_stick_rest(sx, sy, sr);
+                return sr <= 0 && y >= g_h * 0.5f;
+            }()) {
+                // Leave taps available to the game until this finger commits to movement.
+                g_touches.push_back({id, x, y, x, y, kPendingStick, 0, now});
+#else
+            } else if (!g_touch_mouse_ui_open.load(std::memory_order_relaxed) && x / g_w < (1.0f - look_from)) {
                 g_touches.push_back({id, x, y, x, y, kLeftStick, 0, now});
+#endif
             } else if (g_touch_mouse_finger < 0) {
                 g_touch_mouse_finger = id;
                 g_touch_mouse_down_x = x;
@@ -829,6 +843,17 @@ int32_t on_input(android_app*, AInputEvent* e) {
                     continue;
                 }
                 for (auto& t : g_touches) {
+#ifdef NX_P5R
+                    if (t.id == id && t.stick == kPendingStick &&
+                        std::hypot(x - t.x0, y - t.y0) > stick_slop()) {
+                        t.stick = kLeftStick;
+                        if (stick_zone().fixed) {
+                            float sx, sy, sr;
+                            touch_stick_rest(sx,sy,sr);
+                            t.x0 = sx*g_w; t.y0 = sy*g_h;
+                        }
+                    }
+#endif
                     if (t.id == id && t.stick == kLeftStick) {
                         t.x = x;
                         t.y = y;
@@ -852,6 +877,14 @@ int32_t on_input(android_app*, AInputEvent* e) {
             g_touches.erase(std::remove_if(g_touches.begin(), g_touches.end(), [&](const Touch& t) {
                 if (id >= 0 && t.id != id) return false;
 #ifdef NX_P5R
+                if (kind != AMOTION_EVENT_ACTION_CANCEL && t.stick == kPendingStick &&
+                    now >= t.down_ns && now - t.down_ns <= 500'000'000ull &&
+                    std::hypot(AMotionEvent_getX(e, index) - t.x0, AMotionEvent_getY(e, index) - t.y0) <= stick_slop()) {
+                    g_touch_mouse_has_baseline = false;
+                    set_touch_mouse_position(t.x0, t.y0);
+                    g_touch_mouse_has_baseline = false;
+                    g_touch_mouse_clicks_pending.fetch_add(1, std::memory_order_relaxed);
+                }
                 if (kind == AMOTION_EVENT_ACTION_CANCEL) g_touch_keys.erase(t.id);
                 else keyboard_touch(t.id, nullptr);
 #endif
@@ -905,7 +938,8 @@ int32_t on_input(android_app*, AInputEvent* e) {
 #endif
                         ;
 #ifdef NX_P5R
-            if (!control && on_stick(x,y,g_w,g_h)) left = true;
+            if (stick_zone().custom) left = !control && stick_zone().contains(x/g_w,y/g_h);
+            else if (!control && on_stick(x,y,g_w,g_h)) left = true;
 #endif
             Stick stick = control ? kNoStick : left ? kLeftStick : touch_right_stick() ? kRightStick : kNoStick;
             if (control) haptic_tap();  // a click under the thumb
@@ -923,6 +957,11 @@ int32_t on_input(android_app*, AInputEvent* e) {
                 nt.id = id; nt.x0 = x; nt.y0 = y; nt.x = x; nt.y = y;
                 nt.stick = stick; nt.button = b; nt.down_ns = now; nt.control = control;
 #ifdef NX_P5R
+                if (stick == kLeftStick && stick_zone().fixed) {
+                    float sx, sy, sr;
+                    touch_stick_rest(sx,sy,sr);
+                    nt.x0=sx*g_w; nt.y0=sy*g_h;
+                }
                 keyboard_touch(id, control);
 #endif
                 g_touches.push_back(nt);
@@ -1037,6 +1076,9 @@ void read_pad(PadState& p) {
         merge_pad(p, state.axes);
         for (const auto& [key, button] : state.keys) p.buttons |= button;
     }
+#ifdef NX_P5R
+    bool moving_touch = false;
+#endif
     float radius = std::max(1.f, g_h * 0.12f);
     size_t drawn = 0;
     touch_buttons(drawn);
@@ -1078,13 +1120,18 @@ void read_pad(PadState& p) {
     for (auto& t : g_touches) {
         float dx = (t.x - t.x0) / radius, dy = (t.y - t.y0) / radius;
         if (t.stick == kLeftStick) {
-            float sx = dx * stick_sens();
-            float sy = -dy * stick_sens();
+#ifdef NX_P5R
+            moving_touch = true;
+#endif
+            float gain = stick_zone().custom ? 120.f/stick_zone().travel : stick_sens();
+            dx *= gain; dy *= gain;
+            float sx = dx;
+            float sy = -dy;
             p.lx = int32_t(std::clamp(sx, -1.f, 1.f) * kStickMax);
             p.ly = int32_t(std::clamp(sy, -1.f, 1.f) * kStickMax);
             // A drawn layout's stick pushed nearly all the way may hold a button too (Wonder: Y, dash), so running
             // needs no second thumb on the right side.
-            if (drawn && std::abs(dx) > 0.85f) p.buttons |= touch_stick_full_button();
+            if (drawn && std::abs((t.x - t.x0) / radius) > 0.85f) p.buttons |= touch_stick_full_button();
         } else if (t.stick == kRightStick) {
             {
                 // ---- NX_CAMERA_MODE=direct: a REAL touch camera, not a stick under the thumb ------------------
@@ -1214,7 +1261,11 @@ void read_pad(PadState& p) {
         if (on) {
             if (p.lx <= -kDpadFromStick) p.buttons |= kLeft;
             if (p.lx >= kDpadFromStick) p.buttons |= kRight;
-            if (updown_on) {
+            if (updown_on
+#ifdef NX_P5R
+                || (g_touch_mouse_ui_open.load(std::memory_order_relaxed) && touch_mouse_mode() && moving_touch)
+#endif
+            ) {
                 if (p.ly >= kDpadFromStick) p.buttons |= kUp, updown = true;
                 if (p.ly <= -kDpadFromStick) p.buttons |= kDown, updown = true;
             }
@@ -1367,18 +1418,31 @@ size_t touch_overlay(OverlayShape* out, size_t max) {
     auto draw_stick = [&](const Touch& t, float alphaScale = 1.0f, float restRadius = 0.12f) {
         if (k + 2 > max) return;
         float r = restRadius, dx = (t.x - t.x0) / g_h, dy = (t.y - t.y0) / g_h;
+        if (t.stick == kLeftStick && stick_zone().custom) {
+            dx *= r*1000.f/stick_zone().travel;
+            dy *= r*1000.f/stick_zone().travel;
+        }
         float len = std::hypot(dx, dy), s = len > r ? r / len : 1.f;
         out[k++] = {t.x0 / g_w, t.y0 / g_h, r, std::min(1.0f, 0.14f * shade * alphaScale)};
         out[k++] = {(t.x0 / g_h + dx * s) * g_h / g_w, t.y0 / g_h + dy * s, 0.055f * r / 0.12f, std::min(1.0f, 0.45f * shade * alphaScale)};
     };
-    if (stick) {
-        float sx, sy, sr;
-        touch_stick_rest(sx, sy, sr);
-        draw_stick(*stick, touch_stick_opacity(), sr);
-    } else if (k < max
-               ) {  // where the stick goes
-        float sx, sy, sr;
-        touch_stick_rest(sx, sy, sr);
+    const int show = stick_zone().show;
+    static Touch lastStick{};
+    static uint64_t lastActive = 0;
+    float sx, sy, sr;
+    touch_stick_rest(sx, sy, sr);
+    if (stick && show != 2) {
+        if (show == 1) {
+            lastStick = *stick;
+            lastActive = monotonic_ns();
+        }
+        draw_stick(*stick, touch_stick_opacity(), sr > 0 ? sr : kStickRing);
+    } else if (show == 1 && lastActive) {
+        const float u = (monotonic_ns() - lastActive) / 150000000.f;
+        if (u < 1.f)
+            draw_stick(lastStick, touch_stick_opacity() * (1.f-u*u*(3.f-2.f*u)), sr > 0 ? sr : kStickRing);
+        else lastActive = 0;
+    } else if (show == 0 && k < max) {
         out[k++] = {sx, sy, sr, std::min(1.0f, 0.08f * shade * touch_stick_opacity())};
     }
     // NX_CAMERA_MODE decides what the right side shows:

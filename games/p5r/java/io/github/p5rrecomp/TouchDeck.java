@@ -16,6 +16,8 @@ final class TouchDeck {
     String id;
     String name;
     String base;
+    // Left, top, right, bottom in thousandths, fixed, visibility, travel per mille of height.
+    int[] zone;
     ArrayList<Key> keys = new ArrayList<>();
 
     static final class Key {
@@ -70,11 +72,25 @@ final class TouchDeck {
         validateName(name);
         if (packed == null) throw new IllegalArgumentException("missing layout");
         String[] head = packed.split("\\|", -1);
-        if (head.length != 3 || !"v6".equals(head[0])) throw new IllegalArgumentException("invalid layout version");
+        boolean extended = head.length == 4 && "v7".equals(head[0]);
+        if (!extended && (head.length != 3 || !"v6".equals(head[0]))) throw new IllegalArgumentException("invalid layout version");
         String base = checkBase(head[1]);
         String[] items = head[2].split(";", -1);
         if (items.length < 1 || items.length > 128) throw new IllegalArgumentException("invalid key count");
         TouchDeck deck = new TouchDeck(id, name, base);
+        if (extended) {
+            String[] parts = head[3].split(",", -1);
+            if (parts.length != 7) throw new IllegalArgumentException("invalid stick settings");
+            int[] z = new int[7];
+            for (int i=0;i<7;i++) {
+                if (!parts[i].matches("[0-9]{1,4}")) throw new IllegalArgumentException("invalid stick number");
+                z[i] = integer(parts[i]);
+            }
+            if (z[2]>1000 || z[3]>1000 || z[2]-z[0]<100 || z[3]-z[1]<150 ||
+                    z[4]>1 || z[5]>2 || z[6]<50 || z[6]>240)
+                throw new IllegalArgumentException("invalid stick settings");
+            deck.zone = z;
+        }
         Set<String> grouped = new HashSet<>();
         int sticks = 0;
         for (String item : items) {
@@ -103,8 +119,8 @@ final class TouchDeck {
         checkId(target);
         String packed = c.get("NX_TOUCH_LAYOUT_" + target);
         if (packed == null && target.equals(active)) packed = c.get("NX_TOUCH_LAYOUT");
-        String name = isPreset(target) ? PadStyle.LABELS[indexOf(PadStyle.VALUES, target)] : readName(c, target);
-        if (packed != null && packed.startsWith("v6|")) return parse(target, name, packed);
+        String name = displayName(c, target);
+        if (packed != null && (packed.startsWith("v6|") || packed.startsWith("v7|"))) return parse(target, name, packed);
         String base = isPreset(target) ? target : PadStyle.current(c);
         TouchDeck deck = preset(base, "1".equals(c.get("NX_TOUCH_MIRROR")));
         deck.id = target;
@@ -151,18 +167,21 @@ final class TouchDeck {
 
     void reset(boolean mirror) {
         keys = preset(base, mirror).keys;
+        zone = null;
     }
 
     boolean custom() { return id.startsWith("user_"); }
 
     String pack() {
         checkBase(base);
-        StringBuilder out = new StringBuilder("v6|").append(base).append('|');
+        StringBuilder out = new StringBuilder(zone == null ? "v6|" : "v7|").append(base).append('|');
         for (Key key : keys) {
             if (out.charAt(out.length() - 1) != '|') out.append(';');
             out.append(key.source).append(',').append(key.code).append(',').append(key.x).append(',')
                     .append(key.y).append(',').append(key.r).append(',').append(key.alpha).append(',').append(key.group);
         }
+        if (zone != null)
+            for (int i=0;i<zone.length;i++) out.append(i==0?'|':',').append(zone[i]);
         return out.toString();
     }
 
@@ -228,7 +247,8 @@ final class TouchDeck {
         return id != null && (isPreset(id) || id.matches("user_[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}"));
     }
 
-    private static String readName(Map<String,String> c, String id) {
+    static String displayName(Map<String,String> c, String id) {
+        if (isPreset(id)) return PadStyle.LABELS[indexOf(PadStyle.VALUES, id)];
         String encoded = c.get("NX_DECK_NAME_" + id);
         if (encoded == null) return "Custom";
         try { return validateName(new String(Base64.getUrlDecoder().decode(encoded), StandardCharsets.UTF_8)); }

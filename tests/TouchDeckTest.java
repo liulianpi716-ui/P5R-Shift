@@ -62,6 +62,17 @@ public final class TouchDeckTest {
         eq("switch", c.get("NX_P5R_PAD_STYLE"));
         if (!TouchDeck.ids(c).contains(first.id)) throw new AssertionError("custom deck missing");
 
+        TouchDeck tuned = TouchDeck.preset("xbox",false);
+        if (!tuned.pack().startsWith("v6|")) throw new AssertionError();
+        tuned.zone = new int[]{20,250,450,990,1,1,160};
+        TouchDeck zoneCopy = TouchDeck.parse("xbox","Xbox",tuned.pack());
+        if (!java.util.Arrays.equals(tuned.zone,zoneCopy.zone)) throw new AssertionError();
+        zoneCopy.reset(false);
+        if (zoneCopy.zone!=null) throw new AssertionError();
+        for(String bad:new String[]{"0,0,10,1000,1,1,120","0,0,400,900,2,1,120","0,0,400,900,0,3,240","0,0,400,900,0,0,0"}){
+            try {TouchDeck.parse("xbox","Xbox",tuned.pack().substring(0,tuned.pack().lastIndexOf('|')+1)+bad);throw new AssertionError(bad);}
+            catch (IllegalArgumentException expected) {}
+        }
         String saved = c.get("NX_TOUCH_LAYOUT_" + first.id);
         c.put("NX_TOUCH_LAYOUT", "v6|switch|0,0,.8,.8,.05,100,0");
         c.put("NX_TOUCH_LAYOUT_" + first.id, saved);
@@ -77,6 +88,21 @@ public final class TouchDeckTest {
         c.put("NX_P5R_PAD_STYLE", "keyboard");
         PadStyle.select(c, "switch");
         eq(28, TouchDeck.load(c, "keyboard").keys.size());
+
+        Map<String,String> named = new java.util.LinkedHashMap<>();
+        TouchDeck copy = TouchDeck.preset("switch", false);
+        copy.duplicate("哈吉米");
+        copy.save(named);
+        String one = copy.id;
+        copy.duplicate("MixB");
+        copy.save(named);
+        eq(Arrays.asList(one, copy.id), TouchDeck.ids(named).subList(5, 7));
+        eq("MixB", TouchDeck.displayName(named, TouchDeck.active(named)));
+        TouchDeck.load(named, one).save(named);
+        eq("哈吉米", TouchDeck.displayName(named, TouchDeck.active(named)));
+        TouchDeck.load(named, "switch").save(named);
+        eq("switch", TouchDeck.active(named));
+        eq(Arrays.asList(one, copy.id), TouchDeck.ids(named).subList(5, 7));
 
         first.reset(false);
         eq(TouchDeck.preset("switch", false).keys.get(0).x, first.keys.get(0).x);

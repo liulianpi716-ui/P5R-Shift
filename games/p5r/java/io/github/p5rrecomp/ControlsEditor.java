@@ -159,6 +159,7 @@ public final class ControlsEditor extends Activity {
         });
         first.addView(collapse, new LinearLayout.LayoutParams(-2, dp(36)));
         add(first, ("keyboard".equals(deck.id)?tr("键盘","Teclado","Keyboard"):deck.name) + " ▾", this::chooseDeck, false);
+        add(first,tr("移动轮盘","Palanca","Stick"),this::openStick,false);
         add(first, tr("更多按键","Más teclas","More keys"), this::chooseSource, false);
         add(first, tr("配置导入或导出","Importar / exportar","Import / export"), this::more, false); add(first,tr("重置","Restablecer","Reset"),this::confirmReset,false);
         add(first,tr("取消","Cancelar","Cancel"),this::cancel,false); add(first,tr("保存","Guardar","Save"),this::save,true);
@@ -456,6 +457,162 @@ public final class ControlsEditor extends Activity {
     }
 
     private void moveTogether(int drag,float dx,float dy){float minX=-1,minY=-1,maxX=1,maxY=1;for(TouchDeck.Key k:deck.keys)if(k.group==drag){float half=halfWidthNorm(k),ry=k.r*sizeScale;minX=Math.max(minX,half-k.x);maxX=Math.min(maxX,1-half-k.x);minY=Math.max(minY,ry-k.y);maxY=Math.min(maxY,1-ry-k.y);}dx=Math.max(minX,Math.min(maxX,dx));dy=Math.max(minY,Math.min(maxY,dy));for(TouchDeck.Key k:deck.keys)if(k.group==drag){k.x+=dx;k.y+=dy;}}
+
+    private StickEditor stickEditor;
+    @Override public void onBackPressed(){
+        if(stickEditor!=null)stickEditor.close();else cancel();
+    }
+    private void openStick(){
+        stickEditor=new StickEditor();
+        root.addView(stickEditor,new FrameLayout.LayoutParams(-1,-1));
+    }
+    private final class StickEditor extends FrameLayout {
+        final Paint pen=new Paint(Paint.ANTI_ALIAS_FLAG);
+        final RectF rect=new RectF();
+        final int[] z=deck.zone==null?new int[]{0,0,350,1000,0,0,120}:deck.zone.clone();
+        final LinearLayout panel=new P5Views.DialogFrameLayout(ControlsEditor.this);
+        TouchDeck.Key key;
+        float radius;
+        int[] start;
+        int edges;
+        float downX,downY;
+        StickEditor(){
+            super(ControlsEditor.this);
+            for(TouchDeck.Key k:deck.keys)if(k.source<4&&k.code==14)key=k;
+            radius=key==null?.12f:key.r;
+            setElevation(dp(18));setBackgroundColor(P5Theme.INK_BLACK);
+            setWillNotDraw(false);setClickable(true);
+            panel.setOrientation(LinearLayout.VERTICAL);
+            panel.setPadding(dp(10),dp(8),dp(10),dp(8));
+            panel.setClickable(true);
+            TextView title=label(tr("⠿  移动轮盘","⠿  Palanca","⠿  Movement stick"));
+            title.setBackgroundColor(P5Theme.P5_RED);
+            panel.addView(title,-1,dp(32));
+            title.setOnTouchListener(new View.OnTouchListener(){
+                float x,y;
+                public boolean onTouch(View v,MotionEvent e){
+                    if(e.getActionMasked()==0){x=e.getRawX()-panel.getX();y=e.getRawY()-panel.getY();}
+                    if(e.getActionMasked()==2){
+                        panel.setX(Math.max(0,Math.min(getWidth()-panel.getWidth(),e.getRawX()-x)));
+                        panel.setY(Math.max(0,Math.min(getHeight()-panel.getHeight(),e.getRawY()-y)));
+                    }
+                    return true;
+                }
+            });
+            panel.addView(label(tr("拖框移动 · 拖边角缩放","Arrastra el área o sus bordes","Drag area to move · edges to resize")),-1,dp(28));
+            choices(4,tr("浮动","Flotante","Floating"),tr("固定","Fija","Fixed"));
+            choices(5,tr("常驻","Siempre","Always"),tr("操作时","Al usar","In use"),tr("隐藏","Oculta","Hidden"));
+            scale(true,tr("大小","Radio","Size"),Math.round(radius*1000),15);
+            scale(false,tr("推满行程","Recorrido","Travel"),z[6],50);
+            LinearLayout actions=row();
+            add(actions,tr("取消","Cancelar","Cancel"),this::close,false);
+            add(actions,tr("完成","Listo","Done"),this::apply,true);
+            actions.setGravity(Gravity.CENTER);
+            panel.addView(actions,-1,dp(38));
+            FrameLayout.LayoutParams lp=new FrameLayout.LayoutParams(dp(254),-2,Gravity.TOP|Gravity.RIGHT);
+            lp.setMargins(0,dp(8),dp(12),0);
+            addView(panel,lp);
+        }
+        void close(){
+            root.removeView(this);stickEditor=null;
+        }
+        void apply(){
+            if(key==null){
+                if(deck.keys.size()>=128){toast(tr("按键已满","Sin espacio","Layout full"));return;}
+                key=new TouchDeck.Key(1,14,.15f,.72f,radius,100,0);
+                deck.keys.add(key);
+            }
+            key.r=radius;deck.zone=z;
+            dirty=true;close();refreshSelected();canvas.invalidate();
+        }
+        void choices(int slot,String... names){
+            LinearLayout line=row();
+            for(int i=0;i<names.length;i++){
+                final int index=i;
+                TextView v=label(names[i]);
+                v.setBackgroundColor(i==z[slot]?P5Theme.P5_RED:Color.TRANSPARENT);
+                v.setOnClickListener(b->{
+                    line.getChildAt(z[slot]).setBackgroundColor(Color.TRANSPARENT);
+                    z[slot]=index;b.setBackgroundColor(P5Theme.P5_RED);invalidate();
+                });
+                line.addView(v,new LinearLayout.LayoutParams(0,dp(31),1));
+            }
+            panel.addView(line,-1,dp(35));
+        }
+        void scale(boolean size,String name,int value,int min){
+            LinearLayout line=row();
+            TextView caption=label(name+" "+value/10f+"%");
+            line.addView(caption,dp(112),dp(32));
+            android.widget.SeekBar bar=new android.widget.SeekBar(getContext());
+            bar.setContentDescription(name);bar.setMax(240-min);bar.setProgress(value-min);
+            bar.setProgressTintList(android.content.res.ColorStateList.valueOf(P5Theme.P5_RED));
+            bar.setThumbTintList(android.content.res.ColorStateList.valueOf(Color.WHITE));
+            bar.setOnSeekBarChangeListener(new android.widget.SeekBar.OnSeekBarChangeListener(){
+                public void onStartTrackingTouch(android.widget.SeekBar b){}
+                public void onStopTrackingTouch(android.widget.SeekBar b){}
+                public void onProgressChanged(android.widget.SeekBar b,int p,boolean user){
+                    if(size)radius=(p+min)/1000f;else z[6]=p+min;
+                    caption.setText(name+" "+(p+min)/10f+"%");invalidate();
+                }
+            });
+            line.addView(bar,new LinearLayout.LayoutParams(0,dp(34),1));
+            panel.addView(line,-1,dp(34));
+        }
+        @Override protected void onDraw(Canvas c){
+            int w=getWidth(),h=getHeight();
+            rect.set(z[0]*w/1000f,z[1]*h/1000f,z[2]*w/1000f,z[3]*h/1000f);
+            for(TouchDeck.Key k:deck.keys)if(k!=key)
+                art.draw(c,k,k.x*w,k.y*h,radiusPx(k),canvas.globalOpacity,false);
+            pen.setStyle(Paint.Style.FILL);pen.setColor(0x33ff1536);c.drawRect(rect,pen);
+            pen.setStyle(Paint.Style.STROKE);pen.setStrokeWidth(dp(4));pen.setColor(P5Theme.P5_RED);
+            c.drawRect(rect,pen);
+            float x=(key==null?.15f:key.x)*w,y=(key==null?.72f:key.y)*h;
+            pen.setColor(Color.WHITE);pen.setStrokeWidth(dp(1));
+            c.drawCircle(x,y,radius*h*sizeScale,pen);
+            pen.setStyle(Paint.Style.FILL);pen.setColor(0x66ffffff);
+            c.drawCircle(x,y,radius*h*sizeScale*.46f,pen);
+            for(int i=0;i<3;i++)for(int m=0;m<3;m++){
+                if(i==1&&m==1)continue;
+                float px=rect.left+rect.width()*i/2,py=rect.top+rect.height()*m/2;
+                px=Math.max(dp(6),Math.min(w-dp(6),px));py=Math.max(dp(6),Math.min(h-dp(6),py));
+                pen.setColor(P5Theme.P5_RED);c.drawCircle(px,py,dp(7),pen);
+                pen.setColor(Color.WHITE);c.drawCircle(px,py,dp(4),pen);
+            }
+        }
+        @Override public boolean onTouchEvent(MotionEvent e){
+            float x=e.getX(),y=e.getY();
+            switch(e.getActionMasked()){
+                case MotionEvent.ACTION_DOWN:
+                    downX=x;downY=y;edges=0;start=null;
+                    int pad=dp(16);
+                    if(x<rect.left-pad||x>rect.right+pad||y<rect.top-pad||y>rect.bottom+pad)return true;
+                    start=z.clone();
+                    if(Math.abs(x-rect.left)<=pad)edges|=1;
+                    else if(Math.abs(x-rect.right)<=pad)edges|=2;
+                    if(Math.abs(y-rect.top)<=pad)edges|=4;
+                    else if(Math.abs(y-rect.bottom)<=pad)edges|=8;
+                    break;
+                case MotionEvent.ACTION_MOVE:
+                case MotionEvent.ACTION_UP:
+                    if(start==null)break;
+                    int dx=Math.round((x-downX)*1000/getWidth()),dy=Math.round((y-downY)*1000/getHeight());
+                    if(edges==0){
+                        dx=Math.max(-start[0],Math.min(1000-start[2],dx));
+                        dy=Math.max(-start[1],Math.min(1000-start[3],dy));
+                        z[0]=start[0]+dx;z[2]=start[2]+dx;
+                        z[1]=start[1]+dy;z[3]=start[3]+dy;
+                    }
+                    if((edges&1)!=0)z[0]=Math.max(0,Math.min(start[2]-100,start[0]+dx));
+                    if((edges&2)!=0)z[2]=Math.min(1000,Math.max(start[0]+100,start[2]+dx));
+                    if((edges&4)!=0)z[1]=Math.max(0,Math.min(start[3]-150,start[1]+dy));
+                    if((edges&8)!=0)z[3]=Math.min(1000,Math.max(start[1]+150,start[3]+dy));
+                    invalidate();break;
+                case MotionEvent.ACTION_POINTER_UP:
+                case MotionEvent.ACTION_CANCEL:start=null;break;
+            }
+            return true;
+        }
+    }
 
     private final class EditorView extends View {
         private final Paint p = new Paint(Paint.ANTI_ALIAS_FLAG);

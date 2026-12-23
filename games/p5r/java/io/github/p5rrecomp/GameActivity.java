@@ -33,6 +33,8 @@ public final class GameActivity extends NativeActivity implements android.hardwa
         bookmarkMode = scene == 11 || scene == 12 || scene == 13;
         boolean isolatedSaveMode = bookmarkMode || scene == 101 || scene == 150;
         try {
+            android.system.Os.setenv("NX_P5R_TOUCH_SLOP",
+                    Integer.toString(android.view.ViewConfiguration.get(this).getScaledTouchSlop()), true);
             android.system.Os.setenv("P5R_SCENE_TEST", Integer.toString(scene), true);
             android.system.Os.setenv("NX_P5R_ACTION_BINDINGS", isolatedSaveMode ? "0" : "1", true);
             if (isolatedSaveMode) android.system.Os.setenv("P5R_BOOKMARK_DIR", getFilesDir().getAbsolutePath(), true);
