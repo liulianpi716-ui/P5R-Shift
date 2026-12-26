@@ -175,7 +175,7 @@ fs::path data_root() { return fs::u8path(plat::data_root()); }
 
 std::string cstr(uint64_t p) { return p ? std::string(reinterpret_cast<const char*>(p)) : std::string(); }
 
-void add_touch_mouse_param(std::string& xml) {
+void add_mouse_param(std::string& xml) {
     if (xml.find("enable-mouse") != std::string::npos) return;
     const size_t root = xml.find("<Application");
     if (root == std::string::npos) return;
@@ -443,15 +443,12 @@ void MountRom(CPU& c) {
         g_image_mounts[name] = true;
         log("fs: mounted %s: -> the game file's RomFS", name.c_str());
         if (name == "app0" && game::kInfo.program_id == 0x01005CA01580E000ull) {
-            const char* mode = std::getenv("NX_CAMERA_MODE");
-            const char* legacy = std::getenv("NX_TOUCH_MOUSE");
-            const bool touch_mode = (mode && (std::strcmp(mode, "touch") == 0 || std::strcmp(mode, "swipe") == 0))
-                || (legacy && std::strcmp(legacy, "1") == 0);
+            // The game creates MouseManager at boot, before a physical mouse may be connected.
             const char* native_3d = std::getenv("NX_3D_RES");
             const char* handheld = std::getenv("NX_HANDHELD");
             const bool handheld_default = handheld && !std::strcmp(handheld, "1") && (!native_3d || !*native_3d);
             const std::string rel = game_image_path("app_config/boot_config.xml");
-            if ((touch_mode || (native_3d && *native_3d) || handheld_default) && mod_file(rel).empty() && !game_image()->find(rel)) {
+            if (mod_file(rel).empty() && !game_image()->find(rel)) {
                 const fs::path key = fs::u8path(rel);
                 const fs::path external = data_root() / "extract" / "romfs" / key;
                 std::error_code file_ec;
@@ -463,16 +460,14 @@ void MountRom(CPU& c) {
                         while ((n = std::fread(buf, 1, sizeof buf, f)) > 0) data.append(buf, n);
                         std::fclose(f);
                         const bool removed = handheld_default && remove_handheld_4k_override(data);
-                        if (removed || touch_mode || (native_3d && *native_3d)) {
-                            if (touch_mode) add_touch_mouse_param(data);
-                            g_virtual.try_emplace(virtual_key(key), std::move(data));
-                            if (removed) log("fs: removed stale 4K override from handheld boot config view");
-                            log("fs: virtual app_config/boot_config.xml from extract config");
-                        }
+                        add_mouse_param(data);
+                        g_virtual.try_emplace(virtual_key(key), std::move(data));
+                        if (removed) log("fs: removed stale 4K override from handheld boot config view");
+                        log("fs: virtual app_config/boot_config.xml from extract config");
                     } else {
                         log("fs: could not read extract app_config/boot_config.xml; preserving it");
                     }
-                } else if (touch_mode) {
+                } else {
                     constexpr char boot_config[] =
                         "<Application><params><param name=\"enable-mouse\">true</param></params></Application>\n";
                     g_virtual.try_emplace(virtual_key(key), boot_config);

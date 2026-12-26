@@ -4,10 +4,8 @@ import android.content.Context;
 import android.content.SharedPreferences;
 import android.hardware.input.InputManager;
 import android.view.InputDevice;
-import android.view.KeyEvent;
 import java.util.ArrayList;
 import java.util.List;
-import java.util.Locale;
 
 /** Display preferences for individual Android input devices. */
 final class ControllerStyles {
@@ -32,6 +30,7 @@ final class ControllerStyles {
     }
 
     private static String key(InputDevice device) {
+        if (device == null) return "default";
         return device.getVendorId() + ":" + device.getProductId() + ":" + device.getDescriptor();
     }
 
@@ -40,44 +39,27 @@ final class ControllerStyles {
     }
 
     static int preference(Context context, InputDevice device) {
-        return prefs(context).getInt(key(device), AUTO);
+        SharedPreferences options = prefs(context);
+        return options.getInt(key(device), options.getInt("default", AUTO));
     }
 
     static void save(Context context, InputDevice device, int style) {
         SharedPreferences.Editor edit = prefs(context).edit();
-        if (style == AUTO) edit.remove(key(device));
-        else edit.putInt(key(device), style);
+        edit.putInt(key(device), style);
         edit.apply();
     }
 
     static int resolved(Context context, InputDevice device) {
-        int style = preference(context, device);
-        if (style >= 0 && style < PadStyle.VALUES.length) return style;
-        // Device names alone can refer to multiple firmware modes.
-        int detected = ControllerStyleRules.resolve(device.getVendorId(), device.getProductId(), device.getName());
-        if (detected == SWITCH && device.getVendorId() != 0x057e) return AUTO;
-        return detected;
+        return ControllerStyleRules.deviceStyle(preference(context, device), device.getVendorId(),
+                device.getProductId(), device.getName());
     }
 
-    static void markActive(Context context, InputDevice device) {
-        String identity = key(device);
-        if (!identity.equals(prefs(context).getString("last_active", "")))
-            prefs(context).edit().putString("last_active", identity).apply();
-    }
-
-    static String description(Context context, InputDevice device) {
-        boolean[] keys = device.hasKeys(KeyEvent.KEYCODE_BUTTON_A, KeyEvent.KEYCODE_BUTTON_B,
-                KeyEvent.KEYCODE_BUTTON_X, KeyEvent.KEYCODE_BUTTON_Y);
-        int faces = 0;
-        for (boolean present : keys) if (present) faces++;
-        String active = key(device).equals(prefs(context).getString("last_active", ""))
-                ? " · " + Lang.t("Último mando", "Last controller") : "";
-        int profile = resolved(context, device);
-        String label = profile == AUTO ? Lang.t("Automático", "Automatic")
-                : profile == 4 ? Lang.t("Teclado", "Keyboard") : PadStyle.LABELS[profile];
-        return String.format(Locale.ROOT, "%s · %04X:%04X · %d/4 · %s%s", device.getName(),
-                device.getVendorId(), device.getProductId(), faces,
-                label, active);
+    static final class Listener implements InputManager.InputDeviceListener {
+        private final Runnable refresh;
+        Listener(Runnable refresh) { this.refresh = refresh; }
+        public void onInputDeviceAdded(int id) { refresh.run(); }
+        public void onInputDeviceRemoved(int id) { refresh.run(); }
+        public void onInputDeviceChanged(int id) { refresh.run(); }
     }
 
     private ControllerStyles() {}

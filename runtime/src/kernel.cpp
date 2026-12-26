@@ -531,7 +531,12 @@ static void svc_impl(CPU& c, uint32_t imm, uint64_t pc) {
                 rc = 0xD001;
                 break;
             }
-            if (size > g_heap_size) commit(kHeapBase + g_heap_size, size - g_heap_size);
+            if (size > g_heap_size && !commit(kHeapBase + g_heap_size, size - g_heap_size)) {
+                log("heap: mapping failed old=%llu requested=%llu", (unsigned long long)g_heap_size, (unsigned long long)size);
+                rc = 0xD001;
+                break;
+            }
+            log("heap: SetHeapSize bytes=%llu", (unsigned long long)size);
             vm_set(kHeapBase, kHeapMax, kMemInaccessible, 0);
             if (size) vm_set(kHeapBase, size, kMemHeap, 3);
             g_heap_size = size;

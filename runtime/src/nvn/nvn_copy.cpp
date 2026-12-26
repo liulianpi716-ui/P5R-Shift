@@ -88,7 +88,7 @@ void ClearTexture(CPU& c) {
 // memory first: the GPU writes such textures, so that memory holds nothing of them here.
 /** H batch (after GPT 08 §1.2): local return info of THIS call's zero initialisation ("did it really issue a clear, on
  * which image / command buffer, and did ensure_contents return the same image without a layout change"). Passed only
- * when NX_R32F_CLEAR_BARRIER=1; null in every other case. */
+ * when the R32F barrier is enabled; null in every other case. */
 GpuImage* fill_target(VkCommandBuffer cb, uint64_t texture, bool skip_clear = false, r32f::InitClear* init = nullptr) {
     Texture* t = get<Texture>(texture);
     GpuImage* img = t ? image_of(texture) : nullptr;
@@ -140,7 +140,7 @@ GpuImage* fill_target(VkCommandBuffer cb, uint64_t texture, bool skip_clear = fa
     }
     GpuImage* ret = ensure_contents(cb, texture, init ? &init->ensure_wrote : nullptr);
     // H batch: report whether ensure_contents returned the same image, left it in TRANSFER_DST_OPTIMAL and issued
-    // no write of its own. `init` is null unless NX_R32F_CLEAR_BARRIER=1 (no record in the normal path).
+    // no write of its own. `init` is null unless the R32F barrier is enabled (no record in the normal path).
     if (init) {
         init->ensure_same = ret == img;
         init->ensure_layout_dst = ret && ret->layout == VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
@@ -381,9 +381,9 @@ void replay_clear_texture(VkCommandBuffer cb, const Cmd& c, const CmdList& list)
     ClearTextureInfo info;
     std::memcpy(&info, list.blob_ptr(c.blob, sizeof(ClearTextureInfo)), sizeof info);
     Texture* t = get<Texture>(c.a[0]);
-    // H batch: only NX_R32F_CLEAR_BARRIER=1 (and no diagnostic probe) pays for the local init facts; otherwise the
+    // H batch: only the enabled barrier (and no diagnostic probe) pays for the local init facts; otherwise the
     // original call path is byte-for-byte the same work.
-    const bool r32f_on = r32f::insert() && !cdiag::on();
+    const bool r32f_on = r32f::insert(is_mali()) && !cdiag::on();
     r32f::InitClear init;
     GpuImage* img = t ? fill_target(cb, c.a[0], false, r32f_on ? &init : nullptr) : nullptr;
     if (!img) return;

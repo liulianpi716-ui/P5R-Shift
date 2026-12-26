@@ -4,6 +4,11 @@ import java.util.Locale;
 
 final class ControllerStyleRules {
     static final int SWITCH = 0, XBOX = 1, PS4 = 2, PS5 = 3;
+    static int deviceStyle(int preference, int vendor, int product, String name) {
+        if (preference >= 0 && preference < PadStyle.VALUES.length) return preference;
+        int detected = resolve(vendor, product, name);
+        return detected == SWITCH && vendor != 0x057e ? -1 : detected;
+    }
     static int resolve(int vendor, int product, String deviceName) {
         String name = deviceName == null ? "" : deviceName.toLowerCase(Locale.ROOT);
         if (vendor == 0x054c) {

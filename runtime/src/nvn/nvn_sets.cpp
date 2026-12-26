@@ -23,7 +23,12 @@
 #include "nvn_mid_trace.h"
 #include <nx/game.h>
 
+#include <atomic>
+namespace nx::nvn { void sampler_refresh_config(); }
 namespace nx::nvn::replay {
+#ifdef NX_P5R
+std::atomic<bool> refresh_lod{false};
+#endif
 
 using namespace nx::vk;
 
@@ -431,6 +436,13 @@ static inline uint64_t hash_step(uint64_t h, uint64_t v) {
     return (h ^ v) * 0x100000001B3ull ^ (h >> 31);
 }
 
+static uint64_t g_fast_set_hashes = 0;
+static bool fast_set_hash_on() {
+    static const char* const flag = std::getenv("NX_P5R_SET_FAST");
+    static const bool enabled = flag && flag[0] == '1';
+    return enabled;
+}
+
 bool set_cache_on() {
     static const bool on = [] {
         const char* e = std::getenv("NX_SET_CACHE");
@@ -648,10 +660,26 @@ void resolve_sets(const ProgramLayout& layout) {
         std::vector<SetWrite>& cache_arena = is_set1 ? g_set1_arena : g_set_arena;
 
         uint64_t h = handle_bits(layout.sets[k]) * 0x9E3779B97F4A7C15ull;
-        for (uint32_t j = 0; j < key_n; j++) {
-            const SetWrite& e = key_ptr[j];
-            for (uint64_t v : {uint64_t(e.binding) << 32 | e.type, e.a, e.b, e.c})
-                h = hash_step(h, v);
+        if (fast_set_hash_on()) {
+            ++g_fast_set_hashes;
+            // Keep the four independent fields off one serial dependency chain.
+            uint64_t x = h, y = key_n, z = 0, w = 0;
+            for (uint32_t j = 0; j < key_n; j++) {
+                const SetWrite& e = key_ptr[j];
+                x = (x ^ (uint64_t(e.binding) << 32 | e.type)) * 0x9e3779b185ebca87ull;
+                y = (y ^ e.a) * 0xc2b2ae3d27d4eb4full;
+                z = (z ^ e.b) * 0x165667b19e3779f9ull;
+                w = (w ^ e.c) * 0x85ebca77c2b2ae63ull;
+            }
+            h = x ^ ((y << 13) | (y >> 51)) ^ ((z << 31) | (z >> 33)) ^ ((w << 47) | (w >> 17));
+            h = (h ^ (h >> 33)) * 0xff51afd7ed558ccdull;
+            h ^= h >> 29;
+        } else {
+            for (uint32_t j = 0; j < key_n; j++) {
+                const SetWrite& e = key_ptr[j];
+                for (uint64_t v : {uint64_t(e.binding) << 32 | e.type, e.a, e.b, e.c})
+                    h = hash_step(h, v);
+            }
         }
 
         const uint32_t lr_idx = uint32_t(((h >> 32) ^ (h >> 16) ^ h) & (kLastResolvedSlots - 1));
@@ -800,7 +828,7 @@ void texture_for(uint64_t handle, uint64_t& texture, SamplerInfo& sampler, ViewI
 // gather_textures left them), storage images (set 3). Records uploads and layout changes, so it runs outside render
 // passes when textures or images need them. A set is allocated when its first binding is written: the sets no stage
 // declares anything in (usually two of the four) are neither allocated nor bound.
-void build_sets(VkCommandBuffer cb, const std::vector<const ShaderInfo*>& shaders, const ProgramLayout& layout) {
+void build_sets(VkCommandBuffer cb, const std::vector<const ShaderInfo*>& shaders, const ProgramLayout& layout, VkImageView ripple) {
     Descriptors& d = g_sets;
     if (draw_slow(kSlowScratch)) {
         d = Descriptors{};
@@ -1162,7 +1190,7 @@ void build_sets(VkCommandBuffer cb, const std::vector<const ShaderInfo*>& shader
                                 s_active_sh_slot->last_set2_layout == layout.sets[2] &&
                                 s_active_sh_slot->last_set2_gen == g_set_generation);
     if (cached && !every_set && !t_bindings.empty() && !draw_slow(kSlowScratch) &&
-        t.set2_unchanged && (set2_hit_slot || set2_hit_global)) {
+        !ripple && t.set2_unchanged && (set2_hit_slot || set2_hit_global)) {
         d.sets[2] = set2_hit_slot ? s_active_sh_slot->last_set2 : s_last_set2;
         if (nx::nvn::midtrace::enabled())  // batch 40: both hit bits + chosen + serial/gen + set/layout
             nx::nvn::midtrace::read_set2_reuse(replay_frame_id(), current_pass_serial(), set2_hit_slot ? 1 : 0,
@@ -1218,6 +1246,10 @@ void build_sets(VkCommandBuffer cb, const std::vector<const ShaderInfo*>& shader
                 } else {
                     proof = "dummy";
                 }
+            }
+            if (ripple && k == 1) {
+                ii.imageView = ripple;
+                ii.imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
             }
             ii.sampler = r.vk_sampler ? r.vk_sampler : sampler_for(r.sampler, b->image.depth, g_state.depth.depth_test);
             if (nx::nvn::midtrace::enabled()) {
@@ -2070,6 +2102,15 @@ void sets_begin_submit() {
     }
     s_support_cache.gen = 0;
     s_const_data_cache[0].gen = s_const_data_cache[1].gen = 0;
+#ifdef NX_P5R
+    // Refresh on the replay thread before resolving any cached sampler handles.
+    if (refresh_lod.load(std::memory_order_acquire) && refresh_lod.exchange(false)) {
+        sampler_refresh_config();
+        handles_reset();
+        std::memset(s_last_resolved, 0, sizeof s_last_resolved);
+        log("nvn: refreshed texture quality at submit");
+    }
+#endif
     uint64_t mark = t_replay_mark, epoch = current_epoch();
     if (!mark || mark != g_handle_mark || epoch != g_handle_epoch || g_handle_used > kHandleSlots / 2) {
         handles_reset();
@@ -2102,6 +2143,10 @@ void sets_begin_submit() {
 }
 
 void sets_log() {
+    if (fast_set_hash_on()) {
+        log("nvn: fast set hashes %llu", (unsigned long long)g_fast_set_hashes);
+        g_fast_set_hashes = 0;
+    }
     if (g_handle_hits + g_handle_misses + g_sets_skipped)
         log("nvn: texture handles: %llu from the submit's cache, %llu looked up; %llu empty descriptor sets skipped",
             (unsigned long long)g_handle_hits, (unsigned long long)g_handle_misses, (unsigned long long)g_sets_skipped);

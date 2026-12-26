@@ -61,6 +61,64 @@ using namespace replay;
 
 namespace {
 
+#ifdef NX_P5R
+// The footstep refraction shader samples neighbours of the fragment it is writing.
+// On Mali those neighbours can live in another unfinished tile. One full-resolution
+// copy is reused across draws; boot resolution and Vulkan device are fixed per run.
+static VkImageView ripple_source(VkCommandBuffer cb, GpuImage& src) {
+    static GpuImage copy;
+    static bool failed = false;
+    if (failed || src.levels != 1 || src.layers != 1 || src.depth != 1 ||
+        src.format != VK_FORMAT_A2B10G10R10_UNORM_PACK32) return VK_NULL_HANDLE;
+    if (!copy.image) {
+        VkDevice dev = vk_device();
+        auto fail = [&]() {
+            if (copy.image) p_vkDestroyImage(dev, copy.image, nullptr);
+            if (copy.memory) p_vkFreeMemory(dev, copy.memory, nullptr);
+            copy = {};
+            failed = true;
+            log("p5r: ripple copy unavailable");
+            return VkImageView(VK_NULL_HANDLE);
+        };
+        VkImageCreateInfo ci{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
+        ci.imageType = VK_IMAGE_TYPE_2D;
+        ci.format = src.format;
+        ci.extent = {src.width, src.height, 1};
+        ci.mipLevels = ci.arrayLayers = 1;
+        ci.samples = VK_SAMPLE_COUNT_1_BIT;
+        ci.tiling = VK_IMAGE_TILING_OPTIMAL;
+        ci.usage = VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
+        if (p_vkCreateImage(dev, &ci, nullptr, &copy.image) != VK_SUCCESS) return fail();
+        VkMemoryRequirements req{};
+        p_vkGetImageMemoryRequirements(dev, copy.image, &req);
+        VkMemoryAllocateInfo ai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
+        ai.allocationSize = req.size;
+        ai.memoryTypeIndex = memory_type(req.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+        if (p_vkAllocateMemory(dev, &ai, nullptr, &copy.memory) != VK_SUCCESS ||
+            p_vkBindImageMemory(dev, copy.image, copy.memory, 0) != VK_SUCCESS) return fail();
+        VkImageViewCreateInfo vi{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
+        vi.image = copy.image;
+        vi.viewType = VK_IMAGE_VIEW_TYPE_2D;
+        vi.format = copy.format = src.format;
+        vi.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+        if (p_vkCreateImageView(dev, &vi, nullptr, &copy.view) != VK_SUCCESS) return fail();
+        copy.width = src.width;
+        copy.height = src.height;
+        log("p5r: ripple copy %ux%u", copy.width, copy.height);
+    }
+    if (copy.width != src.width || copy.height != src.height) return VK_NULL_HANDLE;
+    transition(cb, src, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+    transition(cb, copy, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+    VkImageCopy region{};
+    region.srcSubresource = region.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+    region.extent = {src.width, src.height, 1};
+    p_vkCmdCopyImage(cb, src.image, src.layout, copy.image, copy.layout, 1, &region);
+    transition(cb, src, VK_IMAGE_LAYOUT_GENERAL);
+    transition(cb, copy, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+    return copy.view;
+}
+#endif
+
 bool g_rendering = false;
 bool g_wall_light_sync_active = false;
 bool g_render_pass = false;
@@ -2214,7 +2272,14 @@ bool draw(VkCommandBuffer cb, const Targets& t, uint32_t mode, bool indexed, con
                                  pimg ? uint32_t(pimg->format) : 0);
         }
     }
-    build_sets(cb, *shaders, layout);
+    VkImageView ripple = VK_NULL_HANDLE;
+#ifdef NX_P5R
+    if (fs && fs->hash == "d3e70fa8c4ed8cb6" && is_mali() && tt.color_count && tt.colors[0] &&
+        g_textures.active_resolved().size() == 2 && g_textures.active_resolved()[1].texture == tt.colors[0]) {
+        if (GpuImage* src = image_of(tt.colors[0])) ripple = ripple_source(cb, *src);
+    }
+#endif
+    build_sets(cb, *shaders, layout, ripple);
     // v3 snapshots: mode 2 with NX_CDIAG_BLOCK=1 takes a tiny block per selected hit (guard window + paired hits); the
     // old sparse full crops are taken when NX_CDIAG_SNAP_FULL is not 0. E is always the 1x1 raw (4-byte value).
     const bool do_full = cdiag::verbose() && cdiag::cfg().snap_hit;
@@ -2948,6 +3013,39 @@ bool draw(VkCommandBuffer cb, const Targets& t, uint32_t mode, bool indexed, con
         occlusion_query_end(cb, oq);
         if (q) zero_draws_end(cb);
     }
+#ifdef NX_P5R
+    // Persona entry can composite the HUD before the model appears. Clear the
+    // temporary destination alpha immediately after the ribbon consumes it.
+    static unsigned ribbon_step;
+    static uint64_t ribbon_color, ribbon_depth, ribbon_frame;
+    const auto& blend = g_state.blend[0];
+    const auto& depth = g_state.depth;
+    if (ribbon_step && (tt.colors[0] != ribbon_color || tt.depth != ribbon_depth ||
+                        g_frame.load(std::memory_order_relaxed) != ribbon_frame))
+        ribbon_step = 0;
+    // The Persona pass can declare two colour slots. Only slot 0 carries the mask.
+    if (indexed && (tt.color_count == 1 || tt.color_count == 2) && tt.colors[0] && tt.depth &&
+        depth.depth_test && !depth.depth_write && depth.depth_func == 3 && !depth.stencil_test &&
+        blend.eq_rgb == 1 && g_state.color.blend_enable[0] && fs && fs->hash == "6103f5f6cb2c2247" &&
+        vs->hash == "6b3a35b4c0ec1891") {
+        if (c.i[0] == 540 && blend.src_rgb == 1 && blend.dst_rgb == 2 && blend.eq_a == 1) {
+            ribbon_step = 1;
+            ribbon_color = tt.colors[0];
+            ribbon_depth = tt.depth;
+            ribbon_frame = g_frame.load(std::memory_order_relaxed);
+        } else if (ribbon_step == 1 && c.i[0] == 540 && blend.eq_a == 3) ribbon_step = 2;
+        else if (ribbon_step == 2 && c.i[0] == 4 && blend.eq_a == 4) ribbon_step = 3;
+        // The final quad uses six indices when the equipped-Persona dialog is open.
+        else if (ribbon_step == 3 && (c.i[0] == 4 || c.i[0] == 6) && blend.src_rgb == 7 && blend.dst_rgb == 8 &&
+                 blend.src_a == 1 && blend.dst_a == 2 && blend.eq_a == 1) {
+            ribbon_step = 0;
+            const float opaque[4] = {0, 0, 0, 1};
+            if (mask_clear(cb, tt, 0, 8, opaque, VkRect2D{{0, 0}, g_pass_extent}))
+                g_bound = Bound{};
+        } else ribbon_step = 0;
+    } else ribbon_step = 0;
+#endif
+
     if (wall_bias) depth_bias_dynamic(cb, false);  // restore the exact state still cached in g_bound.bias
     if (vrs_draw && !cond_this_draw) {
         static uint64_t hits = 0;

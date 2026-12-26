@@ -1240,6 +1240,9 @@ void gpu_present(uint64_t texture, const int32_t* crop, uint64_t origin_ns) {
     replay::written_reset();
     if (dump) frame_dump_write(*src, presents);
     if (due) debug_dump_textures(presents);
+#ifdef NX_P5R
+    sample_p5r_memory(presents);
+#endif
     debug_hud_dump(presents);  // dump_hud (nvn_debug.cpp): only when a frame was armed
     g_replay_frame.fetch_add(1, std::memory_order_relaxed);
     VkPresentInfoKHR pi{VK_STRUCTURE_TYPE_PRESENT_INFO_KHR};

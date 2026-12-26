@@ -101,11 +101,18 @@ struct TouchMouseState {
     uint16_t window_height;
     bool left_down;
 };
+struct MouseButtons {
+    uint8_t buttons;
+    int16_t wheel;
+};
+MouseButtons take_mouse_buttons();
+bool physical_mouse_active();
 struct TouchMouseDelta {
     int32_t x;        // accumulated normalized delta, consumed once by the game camera hook
     int32_t y;
     uint16_t window_width;
     uint16_t window_height;
+    bool physical = false;
 };
 TouchMouseState touch_mouse_state();  // touchscreen-as-mouse input, when NX_TOUCH_MOUSE=1
 TouchMouseDelta take_touch_mouse_delta();
@@ -174,6 +181,10 @@ void write_watch_clear_who();
 bool headless();
 // Ends the process when its memory footprint passes NX_MEM_LIMIT_GB (default 8); logs it every 30 s (macOS).
 void start_memory_guard();
+#if defined(__ANDROID__)
+void notify_scene_memory();
+bool take_scene_cache_trim();
+#endif
 // How much of [from, to) (monotonic ns) the memory guard spent reading (memguard_android.cpp; 0 elsewhere).
 uint64_t memguard_overlap_ns(uint64_t from, uint64_t to);
 // The calling thread's CPU time, page faults (major, minor) and context switches (voluntary, involuntary)

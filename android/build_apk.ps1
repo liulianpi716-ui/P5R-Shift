@@ -69,6 +69,11 @@ if (Test-Path $iconRes) {
     $manifest = "$out\AndroidManifest.xml"
     [System.IO.File]::WriteAllText($manifest, $text)
 }
+if ($Release -and $Game -eq "p5r") {
+    $text = [System.IO.File]::ReadAllText($manifest).Replace('android:debuggable="true"', 'android:debuggable="false"')
+    $manifest = "$out\AndroidManifest.release.xml"
+    [System.IO.File]::WriteAllText($manifest, $text)
+}
 $linkArgs = @()
 
 if ($TestPackage) {

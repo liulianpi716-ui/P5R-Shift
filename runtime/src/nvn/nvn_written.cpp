@@ -12,6 +12,7 @@
 #include <iterator>
 #include <map>
 #include <string>
+#include <utility>
 #include <vector>
 
 #if defined(__aarch64__) || defined(_M_ARM64)
@@ -56,9 +57,39 @@ const uint8_t* g_regions_lo = reinterpret_cast<const uint8_t*>(UINTPTR_MAX);
 const uint8_t* g_regions_hi = nullptr;
 uint64_t g_regions_page_bits[64] = {};
 uint64_t g_ever_written_page_bits[64] = {};
+using AddressRange = std::pair<uintptr_t, uintptr_t>;  // half-open host address range
+std::vector<AddressRange> g_ever_written_ranges;
+uint64_t g_cache_exact_old_positive = 0, g_cache_exact_avoided = 0, g_cache_exact_avoided_bytes = 0;
+
+bool cache_exact_on() {
+    static const bool on = [] { const char* e = std::getenv("NX_P5R_CACHE_EXACT"); return e && e[0] == '1'; }();
+    return on;
+}
+
+void record_ever_written_range(uintptr_t lo, uintptr_t hi) {
+    auto it = std::lower_bound(g_ever_written_ranges.begin(), g_ever_written_ranges.end(), lo,
+                               [](const AddressRange& r, uintptr_t value) { return r.second < value; });
+    if (it != g_ever_written_ranges.end() && it->first <= lo && hi <= it->second) return;
+    while (it != g_ever_written_ranges.end() && it->first <= hi) {
+        lo = std::min(lo, it->first);
+        hi = std::max(hi, it->second);
+        it = g_ever_written_ranges.erase(it);
+    }
+    g_ever_written_ranges.insert(it, {lo, hi});
+}
+
+bool overlaps_ever_written_range(uintptr_t lo, uintptr_t hi) {
+    auto it = std::lower_bound(g_ever_written_ranges.begin(), g_ever_written_ranges.end(), lo,
+                               [](const AddressRange& r, uintptr_t value) { return r.second <= value; });
+    return it != g_ever_written_ranges.end() && it->first < hi;
+}
 
 inline void mark_written_pages(const uint8_t* p, uint64_t size) {
     if (!p || !size) return;
+    if (cache_exact_on()) {
+        const uintptr_t lo = reinterpret_cast<uintptr_t>(p);
+        record_ever_written_range(lo, lo + size);
+    }
     const uintptr_t start_page = reinterpret_cast<uintptr_t>(p) >> 16;
     const uintptr_t end_page = (reinterpret_cast<uintptr_t>(p) + size - 1) >> 16;
     if (end_page - start_page >= 4096) {
@@ -281,16 +312,29 @@ bool may_overlap_ever_written_pages(const uint8_t* p, uint64_t size) {
     if (!p || !size) return false;
     const uintptr_t start_page = reinterpret_cast<uintptr_t>(p) >> 16;
     const uintptr_t end_page = (reinterpret_cast<uintptr_t>(p) + size - 1) >> 16;
+    bool old_positive;
     if (start_page == end_page) {
         const uint32_t bit = uint32_t((start_page ^ (start_page >> 12)) & 4095);
-        return (g_ever_written_page_bits[bit >> 6] >> (bit & 63)) & 1;
+        old_positive = (g_ever_written_page_bits[bit >> 6] >> (bit & 63)) & 1;
+    } else if (end_page - start_page > 16) {
+        old_positive = true;
+    } else {
+        old_positive = false;
+        for (uintptr_t pg = start_page; pg <= end_page; pg++) {
+            const uint32_t bit = uint32_t((pg ^ (pg >> 12)) & 4095);
+            if ((g_ever_written_page_bits[bit >> 6] >> (bit & 63)) & 1) { old_positive = true; break; }
+        }
     }
-    if (end_page - start_page > 16) return true;
-    for (uintptr_t pg = start_page; pg <= end_page; pg++) {
-        const uint32_t bit = uint32_t((pg ^ (pg >> 12)) & 4095);
-        if ((g_ever_written_page_bits[bit >> 6] >> (bit & 63)) & 1) return true;
+    if (old_positive && cache_exact_on()) {
+        ++g_cache_exact_old_positive;
+        const uintptr_t lo = reinterpret_cast<uintptr_t>(p);
+        if (!overlaps_ever_written_range(lo, lo + size)) {
+            ++g_cache_exact_avoided;
+            g_cache_exact_avoided_bytes += size;
+            return false;
+        }
     }
-    return false;
+    return old_positive;
 }
 
 bool written_read(VkCommandBuffer cb, const uint8_t* p, uint64_t size, uint64_t padded, uint64_t align, Upload& out) {
@@ -646,6 +690,12 @@ void written_log() {
             (unsigned long long)g_shared, (unsigned long long)g_merged, (unsigned long long)g_composed,
             (unsigned long long)g_indirect);
     g_shared = g_merged = g_composed = g_indirect = 0;
+    if (cache_exact_on()) {
+        log("nvn: cache exact: old positives %llu, avoided %llu, avoided bytes %llu",
+            (unsigned long long)g_cache_exact_old_positive, (unsigned long long)g_cache_exact_avoided,
+            (unsigned long long)g_cache_exact_avoided_bytes);
+        g_cache_exact_old_positive = g_cache_exact_avoided = g_cache_exact_avoided_bytes = 0;
+    }
 }
 
 }  // namespace nx::nvn::replay

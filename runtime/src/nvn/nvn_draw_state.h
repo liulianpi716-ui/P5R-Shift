@@ -182,7 +182,7 @@ extern DrawTextures g_textures;  // filled by gather_textures, read by build_set
 enum : uint32_t { kNeedBreak = 1, kSampledPending = 2 };
 uint32_t gather_textures(const std::vector<const ShaderInfo*>& shaders);
 void touch_hidden_textures(const std::vector<const ShaderInfo*>& shaders);
-void build_sets(VkCommandBuffer cb, const std::vector<const ShaderInfo*>& shaders, const ProgramLayout& layout);
+void build_sets(VkCommandBuffer cb, const std::vector<const ShaderInfo*>& shaders, const ProgramLayout& layout, VkImageView ripple = VK_NULL_HANDLE);
 // vkUpdateDescriptorSets for what build_sets made, then the sets bound at `point`.
 void bind_sets(VkCommandBuffer cb, VkPipelineBindPoint point, const ProgramLayout& layout);
 Upload zero_stream();  // 64 zero bytes for vertex binding 15

@@ -5,15 +5,16 @@ import android.app.AlertDialog;
 import android.content.DialogInterface;
 import android.content.Intent;
 import android.graphics.Color;
-import android.graphics.drawable.ColorDrawable;
-import android.graphics.drawable.GradientDrawable;
+import android.graphics.Canvas;
+import android.graphics.Paint;
+import android.graphics.Path;
 import android.os.Bundle;
 import android.view.Gravity;
+import android.hardware.input.InputManager;
 import android.view.InputDevice;
 import android.view.KeyEvent;
 import android.view.MotionEvent;
 import android.view.View;
-import android.view.Window;
 import android.view.WindowManager;
 import android.widget.Button;
 import android.widget.FrameLayout;
@@ -28,7 +29,7 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 
-/** Pause overlay for the native game; settings are saved for the next runtime start. */
+/** Pause overlay for the native game; options share the launcher config and controls. */
 public final class PauseActivity extends Activity {
     static { System.loadLibrary("p5r"); }
 
@@ -36,49 +37,78 @@ public final class PauseActivity extends Activity {
     static final int YELLOW = P5Theme.ACID_YELLOW;
     static final int WHITE = P5Theme.PAPER_WHITE;
     static final int MUTED = P5Theme.MUTED_TEXT;
-    static final String MAP_KEY = "NX_GAMEPAD_MAP";
-    static final String[] MAP_ACTIONS_ES = {"A", "B", "X", "Y", "L", "R", "ZL", "ZR", "+", "−", "L3", "R3",
-            "D-pad izquierda", "D-pad arriba", "D-pad derecha", "D-pad abajo"};
-    static final String[] MAP_ACTIONS_EN = {"A", "B", "X", "Y", "L", "R", "ZL", "ZR", "+", "−", "L3", "R3",
-            "D-pad left", "D-pad up", "D-pad right", "D-pad down"};
-
-    static final class Choice {
-        final String category, key, es, en;
-        final String[] values, labelsEs, labelsEn;
-        Choice(String category, String key, String es, String en, String[] values, String[] labelsEs, String[] labelsEn) {
-            this.category = category;
-            this.key = key;
-            this.es = es;
-            this.en = en;
-            this.values = values;
-            this.labelsEs = labelsEs;
-            this.labelsEn = labelsEn;
-        }
-    }
-
-    final List<Choice> choices = new ArrayList<>();
+    final List<Launcher.Option> choices = new ArrayList<>();
+    int subPage;
+    CheatPanel cheats;
+    final Map<String, String> original = new LinkedHashMap<>();
+    P5Views.ControllerHintBar hints;
     final Map<String, String> config = new LinkedHashMap<>();
-    final Map<String, Button> optionButtons = new LinkedHashMap<>();
+    final Map<String, View> optionButtons = new LinkedHashMap<>();
     final List<Button> categoryButtons = new ArrayList<>();
-    final List<Button> verticalNavigation = new ArrayList<>();
+    final List<View> verticalNavigation = new ArrayList<>();
     final String[] categories = {
             t("Video", "Video"), t("Rendimiento", "Performance"), t("Efectos", "Effects"),
-            t("Interfaz", "Interface"), t("Juego", "Game"), t("Mandos", "Controllers")
+            t("TÁCTIL", "TOUCH"), t("Juego", "Game"), t("Mandos", "Controllers")
     };
     LinearLayout settingsPanel;
     ScrollView categoryScroll, optionScroll;
-    Button resumeButton, quitButton, bookmarkButton, firstOptionButton;
+    SectionBar sectionBar;
+    SaveKey saveButton;
+    android.widget.ImageButton back;
+    View highlighted;
+
+    boolean controllerMode() {
+        return hints != null && hints.getVisibility() == View.VISIBLE;
+    }
+
+    private void updateHighlight() {
+        View target = controllerMode() ? getCurrentFocus() : null;
+        if (target instanceof OptionStrip) {
+            OptionStrip strip = (OptionStrip) target;
+            target = strip.getChildAt(currentChoiceIndex(strip.choice));
+        }
+        if (highlighted == target) return;
+        if (highlighted != null) highlighted.setActivated(false);
+        highlighted = target;
+        if (target != null) target.setActivated(true);
+    }
+
+    private View heldKey;
+    private int heldCode;
+
+    private void releaseKey(boolean canceled) {
+        View key = heldKey;
+        heldKey = null;
+        P5Feedback.Press press = (P5Feedback.Press)key.getTag();
+        if (canceled) press.reset();
+        else {
+            press.end();
+            key.performClick();
+        }
+    }
+
+    private void activate(View v) {
+        if (v == null || !v.isEnabled()) return;
+        if (v.getTag() instanceof P5Feedback.Press) ((P5Feedback.Press)v.getTag()).pulse();
+        if (v != back && v != saveButton) P5Feedback.confirm(this);
+        v.performClick();
+    }
+    Button bookmarkButton;
+    View firstOptionButton;
     int selectedCategory;
-    AlertDialog choiceDialog;
-    ScrollView choiceDialogScroll;
-    List<Button> choiceDialogRows;
-    Choice choiceDialogChoice;
-    Button choiceDialogValue;
-    int choiceDialogSelection;
+    @Override protected void attachBaseContext(android.content.Context base) {
+        android.util.DisplayMetrics metrics = base.getResources().getDisplayMetrics();
+        android.content.res.Configuration config = new android.content.res.Configuration();
+        int shortSide = Math.min(metrics.widthPixels, metrics.heightPixels);
+        int longSide = Math.max(metrics.widthPixels, metrics.heightPixels);
+        config.densityDpi = Math.min(metrics.densityDpi,
+                Math.round(160f * Math.min(shortSide / 510f, longSide / 900f)));
+        super.attachBaseContext(base.createConfigurationContext(config));
+    }
 
     static String t(String es, String en) { return Lang.t(es, en); }
 
-    int dp(float value) { return Math.round(value * getResources().getDisplayMetrics().density); }
+    int dp(float value) { return P5Theme.dpx(this, value); }
 
     @Override
     protected void onCreate(Bundle state) {
@@ -98,127 +128,147 @@ public final class PauseActivity extends Activity {
             if (Launcher.syncNative3DBootConfig(config))
                 Launcher.writeConfig(new File(Launcher.dataDir(), "config.txt"), config);
         }
+        original.putAll(config);
         buildScreen();
     }
 
-    void loadOptions() {
-        String[] touchCameraSensitivityValues = new String[11];
-        String[] touchCameraSensitivityLabels = new String[11];
-        for (int i = 0; i < 11; i++) {
-            int percent = i * 25;
-            touchCameraSensitivityValues[i] = Integer.toString((int) Math.round(percent * 2.5));
-            touchCameraSensitivityLabels[i] = Integer.toString(percent) + "%";
-        }
-        choices.add(new Choice(categories[0], "RESOLUTION", "Resolución 3D", "3D Resolution",
-                Launcher.RESOLUTIONS, Launcher.RESOLUTION_LABELS, Launcher.RESOLUTION_LABELS));
-        choices.add(toggle(categories[0], "NX_STRETCH", "Pantalla completa (estirar)", "Fullscreen (stretch)", false));
-        choices.add(new Choice(categories[0], "NX_ULTRAWIDE", "Pantalla ancha real (Hor+)", "True widescreen (Hor+)",
-                new String[] {"0", "1"}, new String[] {"Desactivada", "Automática · más campo de visión"},
-                new String[] {"Off", "Auto · wider field of view"}));
-        choices.add(toggle(categories[0], "NX_FSR", "Superresolución FSR", "FSR super resolution", false));
-        choices.add(new Choice(categories[0], "NX_UW_STRETCH_UI", "Interfaz Hor+", "Hor+ interface", new String[] {"0", "1"},
-                new String[] {"Centrada en 16:9", "Pantalla completa"}, new String[] {"Centered 16:9", "Full width"}));
+    private final ControllerStyles.Listener controllerListener = new ControllerStyles.Listener(() -> {
+        if (selectedCategory == 5) showCategory();
+        else refreshLayout();
+    });
 
-        choices.add(new Choice(categories[1], "GRAPHICS", "Calidad de gráficos", "Graphics quality",
-                new String[] {"low", "medium", "high", "sharp"},
-                new String[] {"Bajos", "Medios", "Altos", "Nítido"},
-                new String[] {"Low", "Medium", "High", "Sharp"}));
-        choices.add(new Choice(categories[1], "NX_MAX_ANISO", "Filtro anisotrópico", "Anisotropic filtering",
-                new String[] {"auto", "1", "2", "4", "8", "16"},
-                new String[] {"Automático", "1x · desactivado", "2x", "4x", "8x", "16x"},
-                new String[] {"Auto", "1x · off", "2x", "4x", "8x", "16x"}));
-        choices.add(new Choice(categories[1], "NX_FPS_CAP", "Límite de fotogramas", "Frame rate limit",
-                new String[] {"30", "60"}, new String[] {"30 fps", "60 fps · experimental"},
-                new String[] {"30 fps", "60 fps · experimental"}));
-        choices.add(toggle(categories[1], "NX_SHADOWS", "Sombras", "Shadows", false));
-        choices.add(new Choice(categories[1], "NX_MALI_LOW_SHADOWS", "Calidad de sombras", "Shadow quality",
-                new String[] {"1", "0"}, new String[] {"Baja · más rendimiento", "Original"},
-                new String[] {"Low · better performance", "Original"}));
-
-        choices.add(new Choice(categories[2], "NX_NO_CROWD", "Multitudes de NPC", "NPC crowds",
-                new String[] {"0", "1"}, new String[] {"Activadas", "Desactivadas · más FPS"},
-                new String[] {"Enabled", "Disabled · more FPS"}));
-        choices.add(new Choice(categories[2], "NX_DISABLE_BLOOM", "Bloom y brillo", "Bloom and glow",
-                new String[] {"0", "1"}, new String[] {"Activados", "Desactivados · más FPS"},
-                new String[] {"Enabled", "Disabled · more FPS"}));
-
-        choices.add(toggle(categories[3], "NX_SHOW_FPS", "Contador de FPS", "FPS counter", false));
-        choices.add(new Choice(categories[3], "NX_TOUCH_SHOW", "Controles táctiles", "Touch controls",
-                new String[] {"1", "0"}, new String[] {"Activados", "Desactivados"}, new String[] {"On", "Off"}));
-        choices.add(toggle(categories[3], "NX_TOUCH_HIDE", "Ocultar controles táctiles", "Hide touch controls", false));
-        choices.add(new Choice(categories[3], "NX_TOUCH_OPACITY", "Opacidad de controles", "Control opacity",
-                new String[] {"50", "85", "100"}, new String[] {"Baja", "Normal", "Alta"},
-                new String[] {"Low", "Normal", "High"}));
-        choices.add(new Choice(categories[3], "NX_TOUCH_HAPTICS", "Vibración al pulsar", "Button Vibration",
-                new String[] {"0", "35", "60", "100"}, new String[] {"NO", "SUAVE", "NORMAL", "FUERTE"},
-                new String[] {"OFF", "SOFT", "NORMAL", "STRONG"}));
-        choices.add(new Choice(categories[3], "NX_STICK_SENSITIVITY", "Sensibilidad de palanca", "Stick sensitivity",
-                new String[] {"50", "75", "100", "125", "150", "200"},
-                new String[] {"50%", "75%", "100%", "125%", "150%", "200%"},
-                new String[] {"50%", "75%", "100%", "125%", "150%", "200%"}));
-        choices.add(new Choice(categories[3], "NX_CAMERA_SENSITIVITY", "Sensibilidad de la rueda de cámara", "Camera wheel sensitivity",
-                new String[] {"50", "75", "100", "125", "150", "200", "250"},
-                new String[] {"50%", "75%", "100%", "125%", "150%", "200%", "250%"},
-                new String[] {"50%", "75%", "100%", "125%", "150%", "200%", "250%"}));
-        choices.add(new Choice(categories[3], "NX_TOUCH_CAMERA_SENS", "Sensibilidad táctil de cámara", "Touch View Sensitivity",
-                touchCameraSensitivityValues, touchCameraSensitivityLabels, touchCameraSensitivityLabels));
-
-        choices.add(new Choice(categories[4], "language", "Idioma de textos y subtítulos", "Text and subtitle language",
-                new String[] {"auto", "en-US", "es", "fr", "de", "it", "ja", "ko", "zh-Hans", "zh-Hant"},
-                new String[] {"Automático", "English", "Español", "Français", "Deutsch", "Italiano", "日本語", "한국어", "简体中文", "繁體中文"},
-                new String[] {"Automatic", "English", "Español", "Français", "Deutsch", "Italiano", "日本語", "한국어", "简体中文", "繁體中文"}));
-        choices.add(new Choice(categories[4], "NX_COLOR_PROFILE", "Perfil de color", "Color profile",
-                new String[] {"0", "1", "2"}, new String[] {"Normal", "Vívido", "P5 Pop"},
-                new String[] {"Default", "Vivid", "P5 Pop"}));
-        choices.add(new Choice(categories[5], "NX_GAMEPAD_LAYOUT", "Distribución A/B", "A/B layout",
-                new String[] {"0", "1"}, new String[] {"Nintendo · A a la derecha", "Xbox · A abajo"},
-                new String[] {"Nintendo · A on right", "Xbox · A on bottom"}));
+    @Override protected void onResume() {
+        super.onResume();
+        getSystemService(InputManager.class).registerInputDeviceListener(controllerListener, null);
+        refreshLayout();
     }
 
-    Choice toggle(String category, String key, String es, String en, boolean defaultOn) {
-        String off = t("Desactivado", "Off"), on = t("Activado", "On");
-        return new Choice(category, key, es, en, new String[] {defaultOn ? "1" : "0", defaultOn ? "0" : "1"},
-                defaultOn ? new String[] {on, off} : new String[] {off, on},
-                defaultOn ? new String[] {on, off} : new String[] {off, on});
+    @Override protected void onPause() {
+        if (heldKey != null) releaseKey(true);
+        getSystemService(InputManager.class).unregisterInputDeviceListener(controllerListener);
+        showHints(false);
+        super.onPause();
+    }
+
+    private void refreshLayout() {
+        if (ControllerStyles.connected(this).isEmpty()) showHints(false);
+        P5Views.setXboxGamepadLayout("1".equals(original.get("NX_GAMEPAD_LAYOUT")));
+    }
+
+    void loadOptions() {
+        Launcher.initOptions(choices);
+        choices.removeIf(o -> o.tab == Launcher.TAB_FILES || o.key.equals("NX_REPLAY_THREAD")
+                || o.key.equals("NX_ASYNC_PIPELINES"));
+    }
+
+    boolean visible(Launcher.Option o) {
+        switch (o.key) {
+            case "language": case "NX_P5R_SKIP_INTRO": case CHEATS: return selectedCategory == 4;
+            case "NX_DISABLE_BLOOM": case "NX_NO_CROWD": return selectedCategory == 2;
+            case "NX_GAMEPAD_LAYOUT": case "NX_P5R_PROMPT_STYLE": return selectedCategory == 5;
+            case "NX_FXAA": case "NX_COLOR_PROFILE": return selectedCategory == 0 && subPage == 1;
+            case "NX_ULTRAWIDE": case "NX_UW_STRETCH_UI": case "NX_STRETCH":
+                return selectedCategory == 0 && subPage == 2;
+            case "NX_CAMERA_MODE": case "NX_STICK_SENSITIVITY": case "NX_CAMERA_SENSITIVITY":
+            case "NX_TOUCH_HIDE_MOUSE": case "NX_TOUCH_CAMERA_SENS": return selectedCategory == 3 && subPage == 1;
+            default:
+                if (o.tab == Launcher.TAB_DISPLAY) return selectedCategory == 0 && subPage == 0;
+                if (o.tab == Launcher.TAB_PERFORMANCE) return selectedCategory == 1;
+                return o.tab == Launcher.TAB_CONTROLS && selectedCategory == 3 && subPage == 0;
+        }
+    }
+
+    private static android.graphics.Bitmap backgroundArt, backArt;
+
+    private android.graphics.Bitmap menuArt(boolean back) {
+        android.graphics.Bitmap cached = back ? backArt : backgroundArt;
+        if (cached != null) return cached;
+        String path = back ? "controls/settings-back.png" : "controls/settings-paper.png";
+        try (java.io.InputStream in = getAssets().open(path)) {
+            android.graphics.BitmapFactory.Options opts = new android.graphics.BitmapFactory.Options();
+            opts.inSampleSize = back ? 4 : 1;
+            android.graphics.Bitmap bitmap = android.graphics.BitmapFactory.decodeStream(in, null, opts);
+            if (back) backArt = bitmap;
+            else backgroundArt = bitmap;
+            return bitmap;
+        } catch (java.io.IOException e) {
+            android.util.Log.e("P5R", "Missing settings art", e);
+            return null;
+        }
     }
 
     void buildScreen() {
         FrameLayout frame = new FrameLayout(this);
-        frame.setBackgroundColor(P5Theme.SCRIM_SETTINGS);
+        frame.getViewTreeObserver().addOnGlobalFocusChangeListener((oldView,newView) -> updateHighlight());
+        frame.setBackgroundColor(0xffcc0018);
+        android.widget.ImageView wallpaper = new android.widget.ImageView(this);
+        wallpaper.setScaleType(android.widget.ImageView.ScaleType.CENTER_CROP);
+        wallpaper.setImageBitmap(menuArt(false));
+        frame.addView(wallpaper, new FrameLayout.LayoutParams(-1, -1));
+        // A single cut-paper silhouette connects navigation and the options sheet.
+        frame.addView(new View(this) {
+            final Paint ink = new Paint(Paint.ANTI_ALIAS_FLAG);
+            final Path cut = new Path();
+            @Override protected void onDraw(Canvas c) {
+                int w = getWidth(), h = getHeight(), edge = dp(302);
+                // Full-height rail, with the paper surface extending beyond the right edge.
+                ink.setColor(0xff110e13);
+                P5Theme.setCallingCardQuad(cut,edge-dp(16),0,w,h,dp(24),0,0,0,0,0,-dp(12),0);
+                c.drawPath(cut,ink);
+                ink.setColor(0xfff6f3eb);
+                P5Theme.setCallingCardQuad(cut,edge,0,w,h,dp(26),0,0,0,0,0,-dp(12),0);
+                c.drawPath(cut,ink);
+                ink.setColor(0xff171419);
+                cut.reset(); cut.moveTo(0,0); cut.lineTo(dp(177),0); cut.lineTo(0,dp(92)); cut.close();
+                c.drawPath(cut,ink);
+
+            }
+        }, new FrameLayout.LayoutParams(-1, -1));
         LinearLayout root = new LinearLayout(this);
         root.setOrientation(LinearLayout.VERTICAL);
-        root.setPadding(dp(28), dp(18), dp(28), dp(16));
+        root.setPadding(dp(42), dp(7), dp(36), dp(12));
 
         LinearLayout header = new LinearLayout(this);
-        header.setGravity(Gravity.CENTER_VERTICAL);
-        LinearLayout titleBox = new LinearLayout(this);
-        titleBox.setOrientation(LinearLayout.VERTICAL);
-        TextView title = text("PERSONA 5 ROYAL", YELLOW, 27, true);
-        title.setTypeface(P5Theme.displayBold());
-        titleBox.addView(title);
+        header.setGravity(Gravity.CENTER_VERTICAL | Gravity.START);
         boolean bookmarkMode = getIntent().getBooleanExtra("p5r_bookmark_mode", false);
-        titleBox.addView(text(bookmarkMode ? t("COPIA DE DEPURACIÓN", "DEBUG COPY") : t("EN PAUSA", "PAUSED"), MUTED, 15, true));
-        header.addView(titleBox, new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1));
-
+        back = new android.widget.ImageButton(this) {
+            final Paint rim = new Paint(Paint.FILTER_BITMAP_FLAG);
+            { rim.setColorFilter(new android.graphics.PorterDuffColorFilter(YELLOW, android.graphics.PorterDuff.Mode.SRC_IN)); }
+            @Override protected void onDraw(Canvas c) {
+                if (isActivated() && backArt != null) {
+                    c.save();
+                    c.concat(getImageMatrix());
+                    android.graphics.Rect bounds = getDrawable().getBounds();
+                    float r = dp(3) * bounds.width() / (float)getWidth();
+                    for (int i = 0; i < 12; i++) {
+                        double a = i * Math.PI / 6;
+                        c.save();
+                        c.translate(r*(float)Math.cos(a), r*(float)Math.sin(a));
+                        c.drawBitmap(backArt, null, bounds, rim);
+                        c.restore();
+                    }
+                    c.restore();
+                }
+                super.onDraw(c);
+            }
+        };
+        back.setBackground(null);
+        back.setPadding(0,0,0,0);
+        back.setScaleType(android.widget.ImageView.ScaleType.FIT_CENTER);
+        back.setImageBitmap(menuArt(true));
+        back.setContentDescription(t("Volver", "Back"));
+        back.setFocusableInTouchMode(true);
+        P5Feedback.tintPress(back);
+        back.setTag(new P5Feedback.Press(back, true));
+        back.setOnClickListener(v -> back.postDelayed(this::leaveSettings,105));
         if (bookmarkMode && getIntent().getBooleanExtra("p5r_bookmark_save", false)) {
             bookmarkButton = actionButton(t("Guardar marcador", "Save bookmark"), false);
             bookmarkButton.setOnClickListener(new View.OnClickListener() {
                 @Override public void onClick(View v) { confirmBookmark(); }
             });
-            header.addView(bookmarkButton, buttonParams(170, 58));
+            header.addView(bookmarkButton, buttonParams(158, 48));
         }
-        quitButton = actionButton(bookmarkMode ? t("Salir del juego", "Quit game") : t("↪  Salir", "↪  Quit"), false);
-        quitButton.setOnClickListener(new View.OnClickListener() {
-            @Override public void onClick(View v) { returnToLauncher(); }
-        });
-        header.addView(quitButton, buttonParams(170, 58));
-        resumeButton = actionButton(t("▶  Continuar", "▶  Continue"), false);
-        resumeButton.setOnClickListener(new View.OnClickListener() {
-            @Override public void onClick(View v) { finish(); }
-        });
-        LinearLayout.LayoutParams resumeParams = buttonParams(220, 58);
-        resumeParams.leftMargin = dp(12);
-        header.addView(resumeButton, resumeParams);
+        header.addView(back, buttonParams(97, 49));
         root.addView(header);
         if (bookmarkMode) root.addView(text(t("Solo botones y palancas. La repetición puede desviarse. Los controles manuales la detienen.",
                 "Buttons and sticks only. Replay may diverge. Manual input can stop it."), MUTED, 12, false));
@@ -227,26 +277,27 @@ public final class PauseActivity extends Activity {
         body.setOrientation(LinearLayout.HORIZONTAL);
         LinearLayout.LayoutParams bodyParams = new LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT, 0, 1);
-        bodyParams.topMargin = dp(16);
-        bodyParams.bottomMargin = dp(8);
+        bodyParams.topMargin = dp(8);
+        bodyParams.bottomMargin = dp(19);
         root.addView(body, bodyParams);
 
         categoryScroll = new ScrollView(this);
-        categoryScroll.setVerticalScrollBarEnabled(true);
+        categoryScroll.setFillViewport(true);
+        categoryScroll.setVerticalScrollBarEnabled(false);
         categoryScroll.setScrollbarFadingEnabled(false);
         LinearLayout side = new LinearLayout(this);
+        categoryScroll.setClipToPadding(false);
+        categoryScroll.setRotation(-1.5f);
+        side.setPadding(dp(11), dp(6), dp(11), dp(6));
         side.setOrientation(LinearLayout.VERTICAL);
+        side.setGravity(Gravity.CENTER_VERTICAL);
         categoryScroll.addView(side, new ScrollView.LayoutParams(
                 ScrollView.LayoutParams.MATCH_PARENT, ScrollView.LayoutParams.WRAP_CONTENT));
-        body.addView(categoryScroll, new LinearLayout.LayoutParams(dp(210), LinearLayout.LayoutParams.MATCH_PARENT));
+        LinearLayout.LayoutParams categoryParams = new LinearLayout.LayoutParams(dp(248), LinearLayout.LayoutParams.MATCH_PARENT);
+        body.addView(categoryScroll, categoryParams);
         settingsPanel = new LinearLayout(this);
         settingsPanel.setOrientation(LinearLayout.VERTICAL);
-        settingsPanel.setPadding(dp(22), dp(18), dp(22), dp(14));
-        GradientDrawable panelBg = new GradientDrawable();
-        panelBg.setColor(P5Theme.INK_SURFACE);
-        panelBg.setCornerRadius(dp(2));
-        panelBg.setStroke(dp(1), P5Theme.BORDER_SUBTLE);
-        settingsPanel.setBackground(panelBg);
+        settingsPanel.setPadding(dp(12), 0, dp(12), 0);
         LinearLayout.LayoutParams panelParams = new LinearLayout.LayoutParams(0,
                 LinearLayout.LayoutParams.MATCH_PARENT, 1);
         panelParams.leftMargin = dp(16);
@@ -254,149 +305,628 @@ public final class PauseActivity extends Activity {
 
         for (int i = 0; i < categories.length; i++) {
             final int index = i;
-            Button category = actionButton(categories[i], i == selectedCategory);
-            category.setTag(Boolean.valueOf(i == selectedCategory));
-            category.setGravity(Gravity.CENTER_VERTICAL | Gravity.START);
-            category.setTextSize(17);
-            category.setOnClickListener(new View.OnClickListener() {
-                @Override public void onClick(View v) {
-                    selectedCategory = index;
-                    refreshCategories();
-                    showCategory();
-                    scrollCategoryIntoView(category);
-                    focusFirstSetting();
+            Button category = new Button(this) {
+                final Paint p = new Paint(Paint.ANTI_ALIAS_FLAG);
+                final Path shape = new Path();
+                @Override protected void onDraw(Canvas c) {
+                    super.onDraw(c);
+                    c.save();
+                    c.translate(dp(31), (getHeight()-dp(31))/2f);
+                    c.scale(dp(29)/32f, dp(29)/32f);
+                    c.skew(-.09f, 0);
+                    p.setColor(isSelected() ? RED : Color.WHITE);
+                    p.setStyle(Paint.Style.FILL);
+                    shape.reset();
+                    switch (index) {
+                        case 0:
+                            p.setStyle(Paint.Style.STROKE);
+                            p.setStrokeWidth(3.5f);
+                            c.drawRect(1, 4, 31, 24, p);
+                            c.drawLine(8, 30, 24, 30, p);
+                            break;
+                        case 1:
+                            for (int j=0; j<3; j++) c.drawRect(2+j*11, 18-j*8, 10+j*11, 30, p);
+                            break;
+                        case 2:
+                            shape.moveTo(13,0); shape.lineTo(17,12); shape.lineTo(29,16);
+                            shape.lineTo(17,20); shape.lineTo(13,32); shape.lineTo(9,20);
+                            shape.lineTo(-2,16); shape.lineTo(9,12); shape.close();
+                            c.drawPath(shape,p);
+                            c.drawCircle(27,4,3,p);
+                            break;
+                        case 3:
+                            for (int j=0;j<4;j++) {
+                                int l = (j%2)*17, t = (j/2)*17;
+                                c.drawRect(l,t,l+13,t+13,p);
+                            }
+                            break;
+                        case 4:
+                            shape.moveTo(5,1); shape.lineTo(31,16); shape.lineTo(5,31);
+                            shape.close(); c.drawPath(shape,p);
+                            break;
+                        case 5:
+                            c.drawRoundRect(-2,5,34,27,8,8,p);
+                            p.setColor(isSelected() ? Color.WHITE : Color.BLACK);
+                            c.drawRect(3,14,15,18,p); c.drawRect(7,10,11,22,p);
+                            c.drawCircle(22,18,2.4f,p); c.drawCircle(27,13,2.4f,p);
+                            break;
+                    }
+                    c.restore();
                 }
+            };
+            category.setText(categories[i]);
+            category.setAllCaps(false);
+            category.setTextSize(android.util.TypedValue.COMPLEX_UNIT_PX, dp(27));
+            category.setTypeface(android.graphics.Typeface.DEFAULT_BOLD, android.graphics.Typeface.BOLD_ITALIC);
+            category.setGravity(Gravity.CENTER_VERTICAL | Gravity.START);
+            category.setPadding(dp(80), 0, dp(14), dp(3));
+            category.setSingleLine(true);
+            category.setTextScaleX(Math.min(1f, dp(118)/category.getPaint().measureText(categories[i])));
+            category.setFocusable(false);
+            new P5Feedback.Press(category);
+            category.setOnClickListener(v -> {
+                if (selectedCategory == index && cheats == null) return;
+                selectCategory(index);
             });
-            LinearLayout.LayoutParams catParams = new LinearLayout.LayoutParams(
-                    LinearLayout.LayoutParams.MATCH_PARENT, dp(62));
-            catParams.bottomMargin = dp(8);
+            LinearLayout.LayoutParams catParams = new LinearLayout.LayoutParams(-1, dp(50));
+            catParams.bottomMargin = dp(9);
             side.addView(category, catParams);
             categoryButtons.add(category);
         }
 
-        TextView hint = text(t("L1/R1: categorías  ·  ↑/↓: opciones  ·  A: seleccionar  ·  B: volver. Mando, FPS y controles táctiles se aplican al instante.",
-                "L1/R1: categories  ·  ↑/↓: options  ·  A: select  ·  B: back. Gamepad, FPS and touch controls apply immediately."), MUTED, 12, false);
-        hint.setPadding(dp(4), 0, 0, 0);
-        root.addView(hint);
+        LinearLayout footer = new LinearLayout(this);
+        footer.setGravity(Gravity.CENTER_VERTICAL);
+        hints = new P5Views.ControllerHintBar(this);
+        hints.setSplitHints(new String[]{"L1/R1", "◀▶"}, new String[]{t("Categorías", "Categories"), t("AJUSTAR", "ADJUST")},
+                new String[]{"↑↓"}, new String[]{t("Opciones", "Options")});
+        hints.setVisibility(View.INVISIBLE);
+        P5Views.setControllerModeActive(false);
+        footer.addView(hints, new LinearLayout.LayoutParams(0, dp(36), 1));
+        saveButton = new SaveKey();
+        saveButton.setRotation(-1.5f);
+        saveButton.setTag(new P5Feedback.Press(saveButton, true));
+        saveButton.setOnClickListener(v -> saveSettings(false));
+        footer.addView(saveButton, buttonParams(212, 66));
+        root.addView(footer);
 
         FrameLayout.LayoutParams full = new FrameLayout.LayoutParams(
                 FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT);
         frame.addView(root, full);
+        sectionBar=new SectionBar();
+        FrameLayout.LayoutParams nav=new FrameLayout.LayoutParams(-1,dp(51));
+        nav.setMargins(dp(342),dp(10),dp(44),0);
+        frame.addView(sectionBar,nav);
         setContentView(frame);
+        refreshCategories();
         showCategory();
-        focusWhenReady(resumeButton);
+        focusWhenReady(saveButton);
+    }
+
+    final class SaveKey extends Button {
+        final Paint ink = new Paint(Paint.ANTI_ALIAS_FLAG);
+        final Path path = new Path();
+        float down;
+
+        SaveKey() {
+            super(PauseActivity.this);
+            setAllCaps(false);
+            setText(t("Guardar", "Save"));
+            setAccessibilityLiveRegion(ACCESSIBILITY_LIVE_REGION_POLITE);
+            setTypeface(android.graphics.Typeface.DEFAULT_BOLD, android.graphics.Typeface.BOLD_ITALIC);
+            setTextSize(android.util.TypedValue.COMPLEX_UNIT_PX, dp(24));
+            setTextColor(Color.WHITE);
+            setBackground(null);
+            setStateListAnimator(null);
+            setGravity(Gravity.CENTER);
+            setPadding(0,dp(2),dp(7),dp(14));
+        }
+
+        void refreshLabel() {
+            setText(original.equals(config) ? t("Guardar", "Save") : t("Sin guardar", "Unsaved"));
+        }
+
+        @Override public boolean performClick() {
+            android.animation.ValueAnimator press = android.animation.ValueAnimator.ofFloat(1f, 0f);
+            press.setDuration(135);
+            press.addUpdateListener(a -> { down = (float)a.getAnimatedValue(); invalidate(); });
+            press.start();
+            return super.performClick();
+        }
+
+        @Override protected void drawableStateChanged() { super.drawableStateChanged(); invalidate(); }
+
+        @Override protected void onDraw(Canvas c) {
+            int w = getWidth(), h = getHeight(), skew = dp(15);
+            float push = isPressed() ? 1f : down;
+            // The foot stays planted. The face and label travel together.
+            P5Theme.setSlantedQuad(path, dp(3), dp(10), w, h, skew, skew);
+            ink.setColor(0xff100c12);
+            c.drawPath(path, ink);
+            P5Theme.setSlantedQuad(path, dp(4), dp(9), w-dp(4), h-dp(4), skew, skew);
+            ink.setColor(0xff8d0015);
+            c.drawPath(path, ink);
+            c.save();
+            c.translate(dp(3)*push, dp(9)*push);
+            P5Theme.setSlantedQuad(path, dp(2), dp(2), w-dp(9), h-dp(14), skew, skew);
+            ink.setColor(push > .5f ? 0xffcd001d : 0xfff0062a);
+            c.drawPath(path, ink);
+            ink.setStyle(Paint.Style.STROKE);
+            ink.setStrokeWidth(dp(3));
+            ink.setColor(isActivated() ? YELLOW : 0xff110b12);
+            c.drawPath(path, ink);
+            ink.setStyle(Paint.Style.FILL);
+            ink.setColor(0xffff7885);
+            c.drawRect(skew+dp(2),dp(4),w-dp(12),dp(6),ink);
+            super.onDraw(c);
+            c.restore();
+        }
+    }
+
+    static final String CHEATS = "NX_P5R_CHEATS";
+    boolean cheatsEnabled() { return "1".equals(config.get(CHEATS)); }
+
+    boolean setCheatMode(String value) {
+        File file = new File(Launcher.dataDir(), "config.txt");
+        Map<String,String> disk = Launcher.readConfig(file);
+        if ("0".equals(value) && !CheatPanel.stopEffects()) {
+            Toast.makeText(this, "未能关闭效果，请稍后重试", Toast.LENGTH_LONG).show();
+            return false;
+        }
+        disk.put(CHEATS, value);
+        if (!Launcher.writeConfig(file, disk)) {
+            Toast.makeText(this, t("Error", "Could not save settings"), Toast.LENGTH_SHORT).show();
+            return false;
+        }
+        original.put(CHEATS, value);
+        config.put(CHEATS, value);
+        refreshCategories();
+        return true;
+    }
+
+    void selectCategory(int index) {
+        cheats = null;
+        subPage = 0;
+        P5Feedback.tab(this);
+        selectedCategory = index;
+        refreshCategories();
+        showCategory();
+        scrollCategoryIntoView(categoryButtons.get(index));
+        focusFirstSetting();
     }
 
     void refreshCategories() {
         for (int i = 0; i < categoryButtons.size(); i++) {
-            boolean active = i == selectedCategory;
-            Button b = categoryButtons.get(i);
-            b.setTag(Boolean.valueOf(active));
-            styleMenuButton(b, active || b.hasFocus());
+            Button tab = categoryButtons.get(i);
+            boolean selected = i == selectedCategory;
+            tab.setSelected(selected);
+            tab.setTextColor(selected ? Color.BLACK : Color.WHITE);
+            tab.setBackground(selected ? slab(Color.WHITE, true) : slab(0xe5110e13, false));
+            if (selected) tab.setShadowLayer(0,0,0,0);
+            else tab.setShadowLayer(1, dp(2), dp(3), Color.BLACK);
+            tab.setRotation(selected ? -2.5f : 0f);
+            tab.animate().translationX(selected ? dp(6) : 0).setDuration(120).start();
         }
     }
 
     void showCategory() {
+        categoryScroll.setVisibility(View.VISIBLE);
+        ((View) saveButton.getParent()).setVisibility(cheats == null ? View.VISIBLE : View.GONE);
+        sectionBar.removeAllViews();
+        sectionBar.setVisibility(View.GONE);
+        settingsPanel.setPadding(dp(12),0,dp(12),0);
         settingsPanel.removeAllViews();
-        TextView heading = text(categories[selectedCategory], YELLOW, 23, true);
-        settingsPanel.addView(heading);
-        View accent = new View(this);
-        accent.setBackgroundColor(RED);
-        LinearLayout.LayoutParams accentParams = new LinearLayout.LayoutParams(dp(72), dp(4));
-        accentParams.topMargin = dp(10);
-        accentParams.bottomMargin = dp(12);
-        settingsPanel.addView(accent, accentParams);
-
         optionScroll = new ScrollView(this);
-        optionScroll.setFillViewport(false);
+        optionScroll.setFillViewport(true);
         LinearLayout rows = new LinearLayout(this);
         rows.setOrientation(LinearLayout.VERTICAL);
+        boolean hasTabs = selectedCategory==0 || selectedCategory==3;
+        rows.setGravity(hasTabs ? Gravity.TOP : Gravity.CENTER_VERTICAL);
+        if (hasTabs) rows.setPadding(0,dp(10),0,0);
+        rows.setTranslationX(dp(15));
+        rows.setAlpha(.5f);
+        rows.animate().translationX(0).alpha(1).setDuration(135)
+                .setInterpolator(new android.view.animation.DecelerateInterpolator()).start();
         verticalNavigation.clear();
-        verticalNavigation.add(resumeButton);
-        verticalNavigation.add(quitButton);
+        if (cheats == null) verticalNavigation.add(saveButton);
+
         if (bookmarkButton != null) verticalNavigation.add(bookmarkButton);
         optionButtons.clear();
         firstOptionButton = null;
-        for (final Choice choice : choices) if (choice.category.equals(categories[selectedCategory])) {
+        if (cheats != null) {
+            optionScroll = null;
+            cheats.populate(settingsPanel);
+            return;
+        } else {
+            if (selectedCategory == 0) tabs(t("ESCALADO","SCALING"), t("MEJORA","ENHANCE"), t("ENCUADRE","FRAMING"));
+            if (selectedCategory == 3) tabs("按键布局", "视角与灵敏度");
+            if (selectedCategory == 5) controllerRows(rows);
+        }
+        for (final Launcher.Option choice : choices) if (cheats == null && visible(choice)) {
+            if (choice.key.equals(CHEATS)) addCheatEntry(rows);
+            if (choice.key.equals("NX_TOUCH_HIDE")) addControlsPositionRow(rows);
             LinearLayout row = new LinearLayout(this);
             row.setGravity(Gravity.CENTER_VERTICAL);
-            row.setPadding(dp(8), dp(6), dp(8), dp(6));
-            TextView label = text(t(choice.es, choice.en), WHITE, 16, false);
+            divider(rows);
+            row.setPadding(dp(24), 0, dp(7), 0);
+            LinearLayout labelBox = new LinearLayout(this);
+            labelBox.setOrientation(LinearLayout.VERTICAL);
+            TextView label = text(t(choice.es, choice.en), Color.BLACK, 20, true);
             label.setTypeface(P5Theme.condensedBold());
-            row.addView(label, new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1));
-            Button value = actionButton(choiceLabel(choice), false);
-            value.setTextSize(15);
-            value.setMinWidth(dp(150));
-            value.setOnClickListener(new View.OnClickListener() {
-                @Override public void onClick(View v) {
-                    if (choice.values.length > 2) showChoicePicker(choice, (Button) v);
-                    else advance(choice, (Button) v);
-                }
-            });
+            labelBox.addView(label);
+            if ("NX_CAMERA_SENSITIVITY".equals(choice.key) || "NX_TOUCH_CAMERA_SENS".equals(choice.key)) {
+                labelBox.addView(text(t(choice.descEs, choice.descEn), 0xff615b60, 11, false));
+            } else if (restartsOnLaunch(choice)) {
+                labelBox.addView(text(t("REINICIAR PARA APLICAR", "RESTART TO APPLY"), 0xff615b60, 11, false));
+            }
+            row.addView(labelBox, new LinearLayout.LayoutParams(0, -2, 0.38f));
+            View value = optionControl(choice);
+            value.setContentDescription(t(choice.es, choice.en) + " " + choiceLabel(choice));
             if ("NX_MALI_LOW_SHADOWS".equals(choice.key) && !"1".equals(config.get("NX_SHADOWS"))) {
                 value.setEnabled(false);
                 value.setAlpha(0.4f);
             }
             optionButtons.put(choice.key, value);
-            if (firstOptionButton == null) firstOptionButton = value;
+            if (firstOptionButton == null && value.isEnabled()) firstOptionButton = value;
             verticalNavigation.add(value);
-            row.addView(value);
-            rows.addView(row, new LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(64)));
-            View divider = new View(this);
-            divider.setBackgroundColor(P5Theme.BORDER_SUBTLE);
-            rows.addView(divider, new LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(1)));
+            row.addView(value, new LinearLayout.LayoutParams(0, dp(48), 0.62f));
+            LinearLayout.LayoutParams params = new LinearLayout.LayoutParams(-1, dp(selectedCategory == 3 || selectedCategory == 1 ? 51 : 63));
+
+            rows.addView(row, params);
+            if ("NX_CAMERA_SENSITIVITY".equals(choice.key)) refreshWheel();
         }
-        if (categories[selectedCategory].equals(categories[5])) addGamepadMapperRow(rows);
-        if (categories[selectedCategory].equals(categories[3])) addControlsPositionRow(rows);
+        refreshLayout();
         optionScroll.addView(rows);
         settingsPanel.addView(optionScroll, new LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT, 0, 1));
     }
 
-    void addGamepadMapperRow(LinearLayout rows) {
+    void register(View button) {
+        if (firstOptionButton == null) firstOptionButton = button;
+        verticalNavigation.add(button);
+    }
+
+    // Navigation stays on the header layer, independent from both scrolling panes.
+    final class SectionBar extends LinearLayout {
+        final Paint ink = new Paint(Paint.ANTI_ALIAS_FLAG);
+        final Path paper = new Path();
+        SectionBar() {
+            super(PauseActivity.this);
+            setWillNotDraw(false);
+            setGravity(Gravity.CENTER_VERTICAL);
+            setPadding(dp(17),dp(3),dp(19),dp(6));
+        }
+        @Override protected void onDraw(Canvas c) {
+            float w=getWidth(), h=getHeight();
+            ink.setColor(0xffda0029);
+            P5Theme.setSlantedQuad(paper,dp(13),dp(6),w,h,dp(17),dp(12));
+            c.drawPath(paper,ink);
+            ink.setColor(0xff100e12);
+            P5Theme.setSlantedQuad(paper,0,0,w-dp(6),h-dp(4),dp(16),dp(15));
+            c.drawPath(paper,ink);
+        }
+        int current;
+        void setIndex(int selected) {
+            current=selected;
+            invalidate();
+        }
+        @Override protected void dispatchDraw(Canvas c) {
+            for (int i=0;i<getChildCount();i++) {
+                View key=getChildAt(i);
+                if (i!=current && !key.isPressed() && !key.isActivated()) continue;
+                ink.setColor(key.isActivated()?YELLOW:0xffdf0029);
+                P5Theme.setSlantedQuad(paper,key.getLeft(),key.getTop(),key.getRight(),key.getBottom(),dp(11),dp(11));
+                c.drawPath(paper,ink);
+            }
+            super.dispatchDraw(c);
+        }
+    }
+
+    final class SectionKey extends TextView {
+        SectionKey(String title) {
+            super(PauseActivity.this);
+            setGravity(Gravity.CENTER);
+            setTypeface(android.graphics.Typeface.DEFAULT_BOLD,android.graphics.Typeface.BOLD_ITALIC);
+            setTextSize(android.util.TypedValue.COMPLEX_UNIT_PX,dp(20));
+            setText(title);
+            setTextColor(Color.WHITE);
+            setSingleLine();
+            setIncludeFontPadding(false);
+            setFocusable(true);
+            setFocusableInTouchMode(false);
+        }
+        @Override protected void onSizeChanged(int w,int h,int oldW,int oldH) {
+            setTextScaleX(1f);
+            if (w>0) setTextScaleX(Math.min(1f,Math.max(.5f,(w-dp(15))/getPaint().measureText(getText().toString()))));
+        }
+        @Override protected void drawableStateChanged() {
+            super.drawableStateChanged();
+            setTextColor(isActivated()?Color.BLACK:Color.WHITE);
+            if (sectionBar!=null) sectionBar.invalidate();
+        }
+    }
+
+    void sections(String[] names,int selected,java.util.function.IntConsumer choose) {
+        sectionBar.setVisibility(View.VISIBLE);
+        for (int i=0;i<names.length;i++) {
+            int index=i;
+            SectionKey tab=new SectionKey(names[i]);
+            tab.setOnClickListener(v->choose.accept(index));
+            if (cheats==null) register(tab);
+            sectionBar.addView(tab,new LinearLayout.LayoutParams(0,-1,names.length>4 && names[i].length()>3?1.5f:1f));
+        }
+        sectionBar.setIndex(selected);
+    }
+
+    void tabs(String... names) {
+        sections(names,subPage,index->{
+            if (subPage==index) return;
+            subPage=index;
+            P5Feedback.tab(this);
+            showCategory();
+            if (controllerMode()) focusFirstSetting();
+        });
+    }
+
+    void actionRow(LinearLayout rows, String title, Button button) {
+        divider(rows);
         LinearLayout row = new LinearLayout(this);
         row.setGravity(Gravity.CENTER_VERTICAL);
-        TextView label = text(t("Asignar botones del mando", "Remap gamepad buttons"), WHITE, 16, false);
-        row.addView(label, new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1));
-        Button configure = actionButton(t("Configurar", "Configure"), false);
-        configure.setOnClickListener(new View.OnClickListener() {
-            @Override public void onClick(View v) { showGamepadMapper(readGamepadMap()); }
+        row.setPadding(dp(24),0,dp(8),0);
+        row.addView(text(title,Color.BLACK,18,true),new LinearLayout.LayoutParams(0,-2,1));
+        row.addView(button,new LinearLayout.LayoutParams(dp(210),dp(44)));
+        register(button);
+        rows.addView(row,new LinearLayout.LayoutParams(-1,dp(55)));
+    }
+
+    Button cheatEntry;
+    void updateCheatEntry() {
+        cheatEntry.setBackground(keyFace(cheatsEnabled()));
+    }
+
+    void addCheatEntry(LinearLayout rows) {
+        cheatEntry=actionButton(t("Entrar","Enter"),false);
+        cheatEntry.setFocusableInTouchMode(false);
+        actionRow(rows,t("Trucos","Cheats"),cheatEntry);
+        rows.getChildAt(rows.getChildCount()-1).setOnClickListener(v->cheatEntry.performClick());
+        updateCheatEntry();
+        cheatEntry.setOnClickListener(v -> {
+            if (cheatsEnabled()) openCheats();
+            else P5Views.showPickerDialog(this,t("¿Activar trucos?","Enable Cheat Mode?"),
+                    new String[]{t("Aceptar","OK"), t("Cancelar","Cancel")},0,
+                    i -> { if (i == 0 && setCheatMode("1")) openCheats(); });
         });
-        if (firstOptionButton == null) firstOptionButton = configure;
-        verticalNavigation.add(configure);
-        row.addView(configure);
-        rows.addView(row, new LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(66)));
+    }
+
+    void openCheats() {
+        P5Feedback.tab(this);
+        cheats = new CheatPanel(this);
+        showCategory();
+        if (controllerMode()) focusFirstSetting();
+    }
+
+    void controllerRows(LinearLayout rows) {
+        List<InputDevice> devices = ControllerStyles.connected(this);
+        if (devices.isEmpty()) devices.add(null);
+        String[] labels = {t("Automático","Automatic"),"Switch","Xbox","PS4","PS5",t("Teclado","Keyboard")};
+        for (InputDevice device : devices) {
+            String title = t("Tipo de mando","Controller Type");
+            Button pick = actionButton(labels[ControllerStyles.preference(this,device)+1]+" ▾",false);
+            pick.setOnClickListener(v -> P5Views.showPickerDialog(this,device == null ? title : device.getName(),
+                    labels,ControllerStyles.preference(this,device)+1, index -> {
+                        ControllerStyles.save(this,device,index-1);
+                        pick.setText(labels[index]+" ▾");
+                    }));
+            actionRow(rows,title+(device == null ? "" : " · "+device.getName()),pick);
+        }
+    }
+
+    void divider(LinearLayout rows) {
+        if (rows.getChildCount() == 0) return;
+        View line = new View(this);
+        line.setBackgroundColor(0x48251b1d);
+        LinearLayout.LayoutParams params = new LinearLayout.LayoutParams(-1, dp(1));
+        params.setMargins(dp(22),0,dp(9),0);
+        rows.addView(line,params);
     }
 
     void addControlsPositionRow(LinearLayout rows) {
+        divider(rows);
         LinearLayout row = new LinearLayout(this);
+
+        row.setPadding(dp(22), 0, dp(14), 0);
         row.setGravity(Gravity.CENTER_VERTICAL);
-        TextView label = text(t("Posición de los controles táctiles", "Touch control positions"), WHITE, 16, false);
+        TextView label = text(t("Posición de controles táctiles", "On-Screen Controls Layout"), Color.BLACK, 20, true);
         row.addView(label, new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1));
-        Button edit = actionButton(t("Mover", "Move"), false);
-        edit.setOnClickListener(new View.OnClickListener() {
-            @Override public void onClick(View v) { startActivity(new Intent(PauseActivity.this, ControlsEditor.class)); }
+        Button edit = actionButton(t("EDITAR", "EDIT LAYOUT"), false);
+        edit.setOnClickListener(v -> {
+            if (!controllerMode()) P5Feedback.confirm(this);
+            edit.postDelayed(() -> startActivity(new Intent(this, ControlsEditor.class)
+                    .putExtra("use_game_frame", true)), 85);
         });
-        if (firstOptionButton == null) firstOptionButton = edit;
-        verticalNavigation.add(edit);
-        row.addView(edit);
-        rows.addView(row, new LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(66)));
+        register(edit);
+        row.addView(edit, new LinearLayout.LayoutParams(dp(170), dp(40)));
+        rows.addView(row, new LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(52)));
     }
 
-    int currentChoiceIndex(Choice choice) {
+    boolean restartsOnLaunch(Launcher.Option choice) {
+        String key = choice.key;
+        return !(CHEATS.equals(key) || "NX_GAMEPAD_LAYOUT".equals(key) || "NX_SHOW_FPS".equals(key)
+                || key.startsWith("NX_TOUCH_") || "NX_STICK_SENSITIVITY".equals(key)
+                || "NX_CAMERA_SENSITIVITY".equals(key) || "NX_FPS_CAP".equals(key)
+                || "GRAPHICS".equals(key));
+    }
+
+    int currentChoiceIndex(Launcher.Option choice) {
         String current = config.get(choice.key);
-        if (current == null && "NX_TOUCH_CAMERA_SENS".equals(choice.key)) current = "250";
+        if (current == null && choice.key.equals("SHARPEN_MODE"))
+            current = "1".equals(config.get("NX_FSR")) ? "fsr" : "1".equals(config.get("NX_CAS")) ? "cas" : "off";
+        if (current == null && "NX_TOUCH_CAMERA_SENS".equals(choice.key)) current = "375";
         for (int i = 0; i < choice.values.length; i++) if (choice.values[i].equals(current)) return i;
-        return 0;
+        return choice.pick;
     }
 
-    void advance(Choice choice, Button valueButton) {
-        selectChoice(choice, (currentChoiceIndex(choice) + 1) % choice.values.length, valueButton);
+    final class OptionStrip extends LinearLayout {
+        final Launcher.Option choice;
+        OptionStrip(Launcher.Option item, String[] labels) {
+            super(PauseActivity.this);
+            choice = item;
+            setFocusable(true);
+            setFocusableInTouchMode(true);
+            setDescendantFocusability(FOCUS_BLOCK_DESCENDANTS);
+            for (int i = 0; i < labels.length; i++) {
+                int index = i;
+                Button key = new Button(getContext());
+                key.setText(labels[i]);
+                key.setAllCaps(false);
+                key.setSingleLine(true);
+                key.setPadding(0, 0, dp(3), dp(4));
+                key.setTypeface(android.graphics.Typeface.DEFAULT_BOLD);
+                key.setTextSize(android.util.TypedValue.COMPLEX_UNIT_PX, dp(labels.length >= 5 ? 14 : 16));
+                key.setTag(new P5Feedback.Press(key));
+                key.setOnClickListener(v -> {
+                    if (index != currentChoiceIndex(choice)) {
+                        P5Feedback.tick(getContext());
+                        selectChoice(choice, index);
+                    }
+                });
+                addView(key, new LinearLayout.LayoutParams(0, -1, 1));
+            }
+
+            update();
+        }
+        @Override public void setEnabled(boolean enabled) {
+            super.setEnabled(enabled);
+            for (int i = 0; i < getChildCount(); i++) getChildAt(i).setEnabled(enabled);
+        }
+        void update() {
+            if (hasFocus()) updateHighlight();
+            int active = currentChoiceIndex(choice);
+            for (int i = 0; i < getChildCount(); i++) {
+                Button b = (Button)getChildAt(i);
+                b.setSelected(i == active);
+                b.setTextColor(Color.WHITE);
+                b.setBackground(keyFace(i == active));
+            }
+        }
+        @Override protected void onSizeChanged(int w, int h, int oldW, int oldH) {
+            super.onSizeChanged(w,h,oldW,oldH);
+            for (int i=0; i<getChildCount(); i++) {
+                Button b = (Button)getChildAt(i);
+                b.setTextScaleX(1);
+                b.setTextScaleX(Math.min(1f,(w/(float)getChildCount()-dp(14))/b.getPaint().measureText(b.getText().toString())));
+            }
+        }
+        void step(int delta) {
+            if (!isEnabled()) return;
+            int next = (currentChoiceIndex(choice) + delta + getChildCount()) % getChildCount();
+            P5Feedback.tick(getContext());
+            selectChoice(choice, next);
+            ((P5Feedback.Press)getChildAt(next).getTag()).pulse();
+        }
+        void cycle() { step(1); }
     }
 
-    boolean selectChoice(Choice choice, int index, Button valueButton) {
-        Map<String, String> previous = new LinkedHashMap<>(config);
+    android.graphics.drawable.Drawable keyFace(boolean active) {
+        return new android.graphics.drawable.Drawable() {
+            final Paint ink = new Paint(Paint.ANTI_ALIAS_FLAG);
+            final Path path = new Path();
+            @Override public boolean isStateful() { return true; }
+            @Override protected boolean onStateChange(int[] state) { invalidateSelf(); return true; }
+            @Override public void draw(Canvas c) {
+                boolean pressed = false;
+                boolean focused = false;
+                for (int s : getState()) {
+                    if (s == android.R.attr.state_pressed) pressed = true;
+                    if (s == android.R.attr.state_activated) focused = true;
+                }
+                int w = getBounds().width(), h = getBounds().height(), skew = dp(6);
+                P5Theme.setSlantedQuad(path, dp(3), dp(6), w, h, skew, skew);
+                ink.setColor(Color.BLACK);
+                c.drawPath(path, ink);
+                int y = pressed ? dp(4) : dp(1);
+                P5Theme.setSlantedQuad(path, 0, y, w-dp(3), h-dp(5)+y, skew, skew);
+                ink.setColor(focused ? YELLOW : active ? Color.BLACK : 0xff171419);
+                c.drawPath(path, ink);
+                int edge = focused ? dp(3) : active ? dp(2) : dp(1);
+                P5Theme.setSlantedQuad(path, edge, y+edge, w-dp(3)-edge, h-dp(5)+y-edge, skew, skew);
+                ink.setColor(active || pressed ? 0xffed0024 : 0xff302c32);
+                c.drawPath(path, ink);
+            }
+            @Override public void setAlpha(int a) {}
+            @Override public void setColorFilter(android.graphics.ColorFilter f) { ink.setColorFilter(f); }
+            @Override public int getOpacity() { return android.graphics.PixelFormat.TRANSLUCENT; }
+        };
+    }
+
+    View optionControl(Launcher.Option choice) {
+        if ("NX_P5R_PAD_STYLE".equals(choice.key)) {
+            Button b = actionButton(TouchDeck.displayName(config, TouchDeck.active(config)) + " ▾",false);
+            b.setOnClickListener(v -> {
+                List<String> ids = TouchDeck.ids(config);
+                String[] names = new String[ids.size()];
+                for (int i=0;i<ids.size();i++) names[i]=TouchDeck.displayName(config,ids.get(i));
+                P5Views.showPickerDialog(this,t(choice.es,choice.en),names,ids.indexOf(TouchDeck.active(config)),i -> {
+                    try {
+                        TouchDeck.load(config, ids.get(i)).save(config);
+                        b.setText(names[i] + " ▾");
+                        saveButton.refreshLabel();
+                    } catch (IllegalArgumentException e) { Toast.makeText(this,"布局数据无效",Toast.LENGTH_SHORT).show(); }
+                }, choice.values.length);
+            });
+            return b;
+        }
+        String[] labels = new String[choice.values.length];
+        int longest = 0;
+        android.graphics.Paint measure = new android.graphics.Paint();
+        measure.setTypeface(P5Theme.condensedBold());
+        measure.setTextSize(dp(labels.length >= 5 ? 12 : 13));
+        for (int i = 0; i < labels.length; ++i) {
+            labels[i] = Lang.t(choice.labelsEs[i], choice.labelsEn[i]);
+            longest = Math.max(longest, (int) measure.measureText(labels[i]));
+        }
+        int width = Math.round((getResources().getDisplayMetrics().widthPixels - dp(354)) * 0.62f);
+        if (labels.length <= 7 && ("NX_FPS_CAP".equals(choice.key) || "RESOLUTION".equals(choice.key) || (longest + dp(9)) * labels.length <= width)) {
+            return new OptionStrip(choice, labels);
+        }
+        Button picker = actionButton(choiceLabel(choice) + "   ▾", false);
+        picker.setOnClickListener(v -> P5Views.showPickerDialog(this, t(choice.es, choice.en),
+                labels, currentChoiceIndex(choice), index -> selectChoice(choice, index)));
+        return picker;
+    }
+
+    void refreshValue(Launcher.Option choice) {
+        View view = optionButtons.get(choice.key);
+        if (view == null) return;
+        if (view instanceof OptionStrip)
+            ((OptionStrip) view).update();
+        else ((Button) view).setText(choiceLabel(choice) + "   ▾");
+        view.setContentDescription(t(choice.es, choice.en) + " " + choiceLabel(choice));
+    }
+
+    private void refreshWheel() {
+        View wheel = optionButtons.get("NX_CAMERA_SENSITIVITY");
+        if (wheel == null) return;
+        String mode = config.get("NX_CAMERA_MODE");
+        boolean enabled = "float".equals(mode) || "fixed".equals(mode);
+        wheel.setEnabled(enabled);
+        ((View)wheel.getParent()).setAlpha(enabled ? 1f : 0.4f);
+    }
+
+    void selectChoice(Launcher.Option choice, int index) {
+        if ("NX_CAMERA_SENSITIVITY".equals(choice.key) && !optionButtons.get(choice.key).isEnabled()) return;
+        if (index == currentChoiceIndex(choice)) return;
+        if (CHEATS.equals(choice.key) && !setCheatMode(choice.values[index])) {
+            refreshValue(choice);
+            return;
+        }
         config.put(choice.key, choice.values[index]);
+        if ("NX_CAMERA_MODE".equals(choice.key)) refreshWheel();
+        if (choice.key.startsWith("SHARPEN_")) {
+            if (!config.containsKey("SHARPEN_MODE"))
+                config.put("SHARPEN_MODE","1".equals(config.get("NX_FSR"))?"fsr":"1".equals(config.get("NX_CAS"))?"cas":"off");
+            Launcher.applySharpening(config);
+        }
+        if (CHEATS.equals(choice.key)) updateCheatEntry();
         if ("NX_ULTRAWIDE".equals(choice.key) && "1".equals(config.get(choice.key))) {
             config.put("NX_STRETCH", "0");
         } else if ("NX_STRETCH".equals(choice.key) && "1".equals(config.get(choice.key))) {
@@ -411,157 +941,54 @@ public final class PauseActivity extends Activity {
             else if ("medium".equals(preset)) config.put("NX_LOD_BIAS", "0.5");
             else if ("sharp".equals(preset)) config.put("NX_LOD_BIAS", "-0.5");
         }
-        if (persist()) {
-            valueButton.setText(choiceLabel(choice));
-            for (String siblingKey : new String[] {"NX_STRETCH", "NX_ULTRAWIDE"}) {
-                if (siblingKey.equals(choice.key)) continue;
-                Button sibling = optionButtons.get(siblingKey);
-                if (sibling != null) {
-                    for (Choice candidate : choices)
-                        if (siblingKey.equals(candidate.key)) sibling.setText(choiceLabel(candidate));
-                }
-            }
-            applyRuntimeOption(choice.key);
-            if ("NX_ULTRAWIDE".equals(choice.key) || "NX_MAX_ANISO".equals(choice.key)
-                    || "NX_UW_STRETCH_UI".equals(choice.key)
-                    || "NX_COLOR_PROFILE".equals(choice.key) || "RESOLUTION".equals(choice.key))
-                Toast.makeText(this, t("Este ajuste se aplica al iniciar el juego.",
-                        "This setting takes effect the next time the game starts."), Toast.LENGTH_SHORT).show();
-            if ("NX_SHADOWS".equals(choice.key)) {
-                Button quality = optionButtons.get("NX_MALI_LOW_SHADOWS");
-                if (quality != null) {
-                    boolean enabled = "1".equals(config.get("NX_SHADOWS"));
-                    quality.setEnabled(enabled);
-                    quality.setAlpha(enabled ? 1.0f : 0.4f);
-                }
-            }
-            return true;
-        } else {
-            config.clear();
-            config.putAll(previous);
-            return false;
+        refreshValue(choice);
+        if ("NX_STRETCH".equals(choice.key) || "NX_ULTRAWIDE".equals(choice.key)) {
+            for (Launcher.Option sibling : choices)
+                if ("NX_STRETCH".equals(sibling.key) || "NX_ULTRAWIDE".equals(sibling.key)) refreshValue(sibling);
         }
+        if ("NX_SHADOWS".equals(choice.key)) {
+            View quality = optionButtons.get("NX_MALI_LOW_SHADOWS");
+            if (quality != null) {
+                boolean enabled = "1".equals(config.get("NX_SHADOWS"));
+                quality.setEnabled(enabled);
+                quality.setAlpha(enabled ? 1f : 0.4f);
+            }
+        }
+        saveButton.refreshLabel();
     }
 
-    String choiceLabel(Choice choice) {
+    void leaveSettings() {
+        if (cheats != null) { cheats.up(); return; }
+        if (original.equals(config)) { finish(); return; }
+        P5Views.showPickerDialog(this, t("Cambios sin guardar", "Unsaved changes"),
+                new String[]{t("Guardar", "Save"), t("Descartar", "Discard changes"), t("Cancelar", "Cancel")}, 0,
+                i -> { if (i == 0) saveSettings(true); else if (i == 1) finish(); });
+    }
+
+    void saveSettings(boolean leave) {
+        if (!original.equals(config) && !persist()) return;
+        for (Launcher.Option choice : choices) {
+            if (java.util.Objects.equals(original.get(choice.key), config.get(choice.key))) continue;
+            if (!restartsOnLaunch(choice)) applyRuntimeOption(choice.key);
+        }
+        original.clear();
+        original.putAll(config);
+        if (leave) { finish(); return; }
+        saveButton.refreshLabel();
+    }
+
+    String choiceLabel(Launcher.Option choice) {
         int index = currentChoiceIndex(choice);
         return Lang.t(choice.labelsEs[index], choice.labelsEn[index]);
-    }
-
-    void showChoicePicker(final Choice choice, final Button valueButton) {
-        choiceDialogChoice = choice;
-        choiceDialogValue = valueButton;
-        choiceDialogSelection = currentChoiceIndex(choice);
-        choiceDialogRows = new ArrayList<>();
-        final AlertDialog dialog = new AlertDialog.Builder(this).create();
-        choiceDialog = dialog;
-        LinearLayout card = dialogCard();
-        card.addView(text(Lang.t(choice.es, choice.en).toUpperCase(java.util.Locale.ROOT), YELLOW, 21, true));
-        card.addView(dialogAccent());
-        TextView description = text(t("Selecciona una opción. Usa ↑/↓ o el deslizador para recorrer la lista.",
-                "Choose an option. Use ↑/↓ or the scrollbar to browse the list."), MUTED, 14, false);
-        LinearLayout.LayoutParams descriptionParams = new LinearLayout.LayoutParams(-1, -2);
-        descriptionParams.bottomMargin = dp(8);
-        card.addView(description, descriptionParams);
-
-        choiceDialogScroll = new ScrollView(this);
-        choiceDialogScroll.setFillViewport(false);
-        choiceDialogScroll.setVerticalScrollBarEnabled(true);
-        choiceDialogScroll.setScrollbarFadingEnabled(false);
-        choiceDialogScroll.setScrollBarStyle(View.SCROLLBARS_INSIDE_INSET);
-        LinearLayout list = new LinearLayout(this);
-        list.setOrientation(LinearLayout.VERTICAL);
-        for (int i = 0; i < choice.values.length; i++) {
-            final int index = i;
-            Button option = actionButton(Lang.t(choice.labelsEs[i], choice.labelsEn[i]), i == choiceDialogSelection);
-            option.setGravity(Gravity.CENTER_VERTICAL | Gravity.START);
-            option.setPadding(dp(14), 0, dp(10), 0);
-            option.setTextSize(15);
-            option.setOnClickListener(new View.OnClickListener() {
-                @Override public void onClick(View v) {
-                    choiceDialogSelection = index;
-                    if (selectChoice(choice, index, valueButton)) dialog.dismiss();
-                }
-            });
-            choiceDialogRows.add(option);
-            LinearLayout.LayoutParams rowParams = new LinearLayout.LayoutParams(-1, dp(48));
-            rowParams.bottomMargin = dp(5);
-            list.addView(option, rowParams);
-        }
-        choiceDialogScroll.addView(list);
-        int visibleRows = Math.max(2, Math.min(5, choice.values.length - 1));
-        int availableHeight = getResources().getDisplayMetrics().heightPixels - dp(216);
-        int listHeight = Math.min(dp(visibleRows * 53), Math.max(dp(96), availableHeight));
-        card.addView(choiceDialogScroll, new LinearLayout.LayoutParams(-1, listHeight));
-
-        Button close = actionButton(t("Cerrar", "Close"), false);
-        close.setTextSize(14);
-        LinearLayout.LayoutParams closeParams = new LinearLayout.LayoutParams(-2, dp(44));
-        closeParams.topMargin = dp(8);
-        closeParams.gravity = Gravity.END;
-        card.addView(close, closeParams);
-        close.setOnClickListener(new View.OnClickListener() {
-            @Override public void onClick(View v) { dialog.dismiss(); }
-        });
-        dialog.setOnDismissListener(new DialogInterface.OnDismissListener() {
-            @Override public void onDismiss(DialogInterface d) {
-                if (choiceDialog == dialog) {
-                    choiceDialog = null;
-                    choiceDialogScroll = null;
-                    choiceDialogRows = null;
-                    choiceDialogChoice = null;
-                    choiceDialogValue = null;
-                }
-            }
-        });
-        dialog.setView(card);
-        dialog.show();
-        styleDialogWindow(dialog, 600, Math.round(listHeight / getResources().getDisplayMetrics().density) + 180);
-        focusChoiceDialogRow(choiceDialogSelection);
-    }
-
-    void focusChoiceDialogRow(int index) {
-        if (choiceDialogRows == null || choiceDialogRows.isEmpty()) return;
-        choiceDialogSelection = (index + choiceDialogRows.size()) % choiceDialogRows.size();
-        dialogCardFocus(choiceDialogRows, choiceDialogSelection);
-        final Button target = choiceDialogRows.get(choiceDialogSelection);
-        final ScrollView scroll = choiceDialogScroll;
-        if (scroll != null) target.post(new Runnable() {
-            @Override public void run() {
-                android.graphics.Rect rect = new android.graphics.Rect();
-                target.getDrawingRect(rect);
-                scroll.offsetDescendantRectToMyCoords(target, rect);
-                int top = scroll.getScrollY();
-                int bottom = top + scroll.getHeight();
-                if (rect.top < top) scroll.smoothScrollTo(0, rect.top);
-                else if (rect.bottom > bottom) scroll.smoothScrollTo(0, rect.bottom - scroll.getHeight());
-            }
-        });
-    }
-
-    boolean handleChoiceDialogKey(KeyEvent event) {
-        if (choiceDialog == null || !choiceDialog.isShowing()) return false;
-        int key = event.getKeyCode();
-        if (key == KeyEvent.KEYCODE_DPAD_UP || key == KeyEvent.KEYCODE_DPAD_DOWN) {
-            if (event.getAction() == KeyEvent.ACTION_DOWN)
-                focusChoiceDialogRow(choiceDialogSelection + (key == KeyEvent.KEYCODE_DPAD_DOWN ? 1 : -1));
-            return true;
-        }
-        if (key == KeyEvent.KEYCODE_BUTTON_A) {
-            if (event.getAction() == KeyEvent.ACTION_DOWN && choiceDialogRows != null)
-                choiceDialogRows.get(choiceDialogSelection).performClick();
-            return true;
-        }
-        if (key == KeyEvent.KEYCODE_BUTTON_B || key == KeyEvent.KEYCODE_BACK || key == KeyEvent.KEYCODE_ESCAPE) {
-            if (event.getAction() == KeyEvent.ACTION_DOWN) choiceDialog.cancel();
-            return true;
-        }
-        return false;
     }
 
     boolean persist() {
         File dir = Launcher.dataDir();
         if (!dir.exists()) dir.mkdirs();
+        Map<String,String> disk = Launcher.readConfig(new File(dir, "config.txt"));
+        for (Map.Entry<String,String> e : disk.entrySet())
+            if (java.util.Objects.equals(original.get(e.getKey()),config.get(e.getKey())))
+                config.put(e.getKey(),e.getValue());
         boolean hasResolution = config.containsKey("RESOLUTION");
         if (hasResolution) Launcher.applyResolutionConfig(config);
         boolean saved = (!hasResolution || Launcher.syncNative3DBootConfig(config))
@@ -594,303 +1021,93 @@ public final class PauseActivity extends Activity {
     static native void updateRuntimeOption(String key, String value);
 
     void applyRuntimeOption(String key) {
-        if ("NX_GAMEPAD_LAYOUT".equals(key) || "NX_GAMEPAD_MAP".equals(key)
-                || "NX_SHOW_FPS".equals(key) || key.startsWith("NX_TOUCH_")
-                || "NX_STICK_SENSITIVITY".equals(key) || "NX_CAMERA_SENSITIVITY".equals(key)) {
-            String value = config.get(key);
-            updateRuntimeOption(key, value == null ? "" : value);
+        if ("NX_GAMEPAD_LAYOUT".equals(key)) P5Views.setXboxGamepadLayout("1".equals(config.get(key)));
+        if ("GRAPHICS".equals(key)) {
+            updateRuntimeOption("NX_LOD_BIAS", config.getOrDefault("NX_LOD_BIAS", "0"));
+        } else {
+            updateRuntimeOption(key, config.get(key));
         }
     }
 
-    void showGamepadMapper(final int[] map) {
-        final int[] selected = {0};
-        final List<Button> rows = new ArrayList<>();
-        final AlertDialog dialog = new AlertDialog.Builder(this).create();
-        LinearLayout card = dialogCard();
-        card.addView(text(t("ASIGNAR BOTONES DEL MANDO", "REMAP GAMEPAD BUTTONS"), YELLOW, 21, true));
-        card.addView(dialogAccent());
-        TextView description = text(t("Selecciona una acción y pulsa el botón que quieres asignar.",
-                "Select an action, then press the button to assign."), MUTED, 14, false);
-        LinearLayout.LayoutParams descriptionParams = new LinearLayout.LayoutParams(-1, -2);
-        descriptionParams.bottomMargin = dp(8);
-        card.addView(description, descriptionParams);
-
-        ScrollView listScroll = new ScrollView(this);
-        listScroll.setFillViewport(false);
-        listScroll.setVerticalScrollBarEnabled(true);
-        listScroll.setScrollbarFadingEnabled(false);
-        LinearLayout list = new LinearLayout(this);
-        list.setOrientation(LinearLayout.VERTICAL);
-        final List<Button> navigation = new ArrayList<>();
-        for (int i = 0; i < map.length; i++) {
-            final int index = i;
-            Button row = actionButton(mapActionLabel(index, map[index]), i == selected[0]);
-            row.setGravity(Gravity.CENTER_VERTICAL | Gravity.START);
-            row.setPadding(dp(16), 0, dp(12), 0);
-            row.setTextSize(15);
-            row.setOnClickListener(new View.OnClickListener() {
-                @Override public void onClick(View v) {
-                    selected[0] = index;
-                    dialogCardFocus(rows, index);
-                    captureGamepadButton(map, index, new Runnable() {
-                        @Override public void run() {
-                            rows.get(index).setText(mapActionLabel(index, map[index]));
-                            dialogCardFocus(navigation, selected[0]);
-                        }
-                    });
-                }
-            });
-            rows.add(row);
-            navigation.add(row);
-            LinearLayout.LayoutParams rowParams = new LinearLayout.LayoutParams(-1, dp(48));
-            rowParams.bottomMargin = dp(5);
-            list.addView(row, rowParams);
-        }
-        listScroll.addView(list);
-        int screenHeight = getResources().getDisplayMetrics().heightPixels;
-        int listHeight = Math.max(dp(100), Math.min(dp(420), screenHeight - dp(240)));
-        card.addView(listScroll, new LinearLayout.LayoutParams(-1, listHeight));
-
-        LinearLayout footer = new LinearLayout(this);
-        footer.setGravity(Gravity.END | Gravity.CENTER_VERTICAL);
-        footer.setPadding(0, dp(10), 0, 0);
-        Button restore = actionButton(t("Restaurar preset", "Restore preset"), false);
-        restore.setTextSize(14);
-        Button close = actionButton(t("Cerrar", "Close"), false);
-        close.setTextSize(14);
-        LinearLayout.LayoutParams footerButton = new LinearLayout.LayoutParams(-2, dp(48));
-        footerButton.rightMargin = dp(8);
-        footer.addView(restore, footerButton);
-        footer.addView(close, new LinearLayout.LayoutParams(-2, dp(48)));
-        card.addView(footer);
-        navigation.add(restore);
-        navigation.add(close);
-
-        restore.setOnClickListener(new View.OnClickListener() {
-            @Override public void onClick(View v) {
-                Map<String, String> previous = new LinkedHashMap<>(config);
-                config.remove(MAP_KEY);
-                if (!persist()) {
-                    config.clear();
-                    config.putAll(previous);
-                    return;
-                }
-                updateRuntimeOption(MAP_KEY, "");
-                int[] defaults = readGamepadMap();
-                System.arraycopy(defaults, 0, map, 0, map.length);
-                for (int i = 0; i < rows.size(); i++) rows.get(i).setText(mapActionLabel(i, map[i]));
-                dialogCardFocus(navigation, selected[0]);
-            }
-        });
-        close.setOnClickListener(new View.OnClickListener() {
-            @Override public void onClick(View v) { dialog.dismiss(); }
-        });
-        dialog.setView(card);
-        dialog.setOnKeyListener(new DialogInterface.OnKeyListener() {
-            @Override public boolean onKey(DialogInterface d, int key, KeyEvent event) {
-                if (event.getAction() != KeyEvent.ACTION_DOWN || event.getRepeatCount() != 0) return true;
-                if (key == KeyEvent.KEYCODE_DPAD_UP || key == KeyEvent.KEYCODE_DPAD_DOWN
-                        || key == KeyEvent.KEYCODE_BUTTON_L1 || key == KeyEvent.KEYCODE_BUTTON_R1) {
-                    int direction = key == KeyEvent.KEYCODE_DPAD_UP || key == KeyEvent.KEYCODE_BUTTON_L1 ? -1 : 1;
-                    selected[0] = (selected[0] + direction + navigation.size()) % navigation.size();
-                    dialogCardFocus(navigation, selected[0]);
-                    return true;
-                }
-                if (key == KeyEvent.KEYCODE_BUTTON_A) {
-                    navigation.get(selected[0]).performClick();
-                    return true;
-                }
-                if (key == KeyEvent.KEYCODE_BUTTON_B) { dialog.cancel(); return true; }
-                return false;
-            }
-        });
-        dialog.show();
-        styleDialogWindow(dialog, 600, 690);
-        focusWhenReady(navigation.get(0));
+    void showHints(boolean visible) {
+        if (hints == null || controllerMode() == visible) return;
+        hints.setVisibility(visible ? View.VISIBLE : View.INVISIBLE);
+        updateHighlight();
+        P5Views.setControllerModeActive(visible);
     }
 
-    String mapTarget(int action) {
-        String label = Lang.t(MAP_ACTIONS_ES[action], MAP_ACTIONS_EN[action]);
-        return PadStyle.key(label, "1".equals(config.get("NX_GAMEPAD_LAYOUT")) ? "xbox" : "switch");
+    @Override public boolean dispatchTouchEvent(MotionEvent event) {
+        if (event.getActionMasked() == MotionEvent.ACTION_DOWN) showHints(false);
+        return super.dispatchTouchEvent(event);
     }
 
-    String mapActionLabel(int action, int key) {
-        return mapTarget(action) + "   ·   " + gamepadKeyName(key);
-    }
-
-    LinearLayout dialogCard() {
-        LinearLayout card = new LinearLayout(this);
-        card.setOrientation(LinearLayout.VERTICAL);
-        card.setPadding(dp(22), dp(20), dp(22), dp(18));
-        GradientDrawable background = new GradientDrawable();
-        background.setColor(P5Theme.INK_BLACK);
-        background.setCornerRadius(dp(1));
-        background.setStroke(dp(2), RED);
-        card.setBackground(background);
-        return card;
-    }
-
-    View dialogAccent() {
-        View accent = new View(this);
-        accent.setBackgroundColor(RED);
-        LinearLayout.LayoutParams params = new LinearLayout.LayoutParams(dp(72), dp(4));
-        params.topMargin = dp(9);
-        params.bottomMargin = dp(12);
-        accent.setLayoutParams(params);
-        return accent;
-    }
-
-    void dialogCardFocus(List<Button> rows, int selected) {
-        for (int i = 0; i < rows.size(); i++) {
-            rows.get(i).setTag(Boolean.valueOf(i == selected));
-            styleMenuButton(rows.get(i), i == selected || rows.get(i).hasFocus());
-        }
-        rows.get(selected).requestFocus();
-    }
-
-    void styleDialogWindow(AlertDialog dialog, int maxWidthDp, int maxHeightDp) {
-        Window window = dialog.getWindow();
-        if (window == null) return;
-        window.setBackgroundDrawable(new ColorDrawable(Color.TRANSPARENT));
-        int width = Math.min(dp(maxWidthDp), getResources().getDisplayMetrics().widthPixels - dp(36));
-        int height = Math.min(dp(maxHeightDp), getResources().getDisplayMetrics().heightPixels - dp(36));
-        window.setLayout(width, height);
-    }
-
-    void captureGamepadButton(final int[] map, final int action, final Runnable onSaved) {
-        final AlertDialog dialog = new AlertDialog.Builder(this).create();
-        LinearLayout card = dialogCard();
-        card.addView(text(Lang.f("ASIGNAR %s", "ASSIGN %s", mapTarget(action)),
-                YELLOW, 21, true));
-        card.addView(dialogAccent());
-        TextView prompt = text(t("Pulsa el botón que quieres asignar.\nAtrás cancela.",
-                "Press the button to assign.\nBack cancels."), WHITE, 17, false);
-        prompt.setPadding(0, dp(10), 0, dp(20));
-        card.addView(prompt);
-        Button cancel = actionButton(t("Cancelar", "Cancel"), false);
-        cancel.setOnClickListener(new View.OnClickListener() {
-            @Override public void onClick(View v) { dialog.cancel(); }
-        });
-        LinearLayout.LayoutParams cancelParams = new LinearLayout.LayoutParams(-1, dp(50));
-        card.addView(cancel, cancelParams);
-        dialog.setView(card);
-        dialog.setOnKeyListener(new DialogInterface.OnKeyListener() {
-            @Override public boolean onKey(DialogInterface d, int key, KeyEvent event) {
-                if (event.getAction() != KeyEvent.ACTION_DOWN || event.getRepeatCount() != 0) return true;
-                if (key == KeyEvent.KEYCODE_BACK || key == KeyEvent.KEYCODE_ESCAPE) { dialog.cancel(); return true; }
-                if (!isGamepadKey(event, key)) return false;
-                int[] previousMap = map.clone();
-                Map<String, String> previousConfig = new LinkedHashMap<>(config);
-                int captured = canonicalKey(key);
-                int old = map[action];
-                for (int i = 0; i < map.length; i++) if (i != action && map[i] == captured) map[i] = old;
-                map[action] = captured;
-                StringBuilder encoded = new StringBuilder();
-                for (int i = 0; i < map.length; i++) {
-                    if (i != 0) encoded.append(',');
-                    encoded.append(map[i]);
-                }
-                config.put(MAP_KEY, encoded.toString());
-                if (persist()) {
-                    updateRuntimeOption(MAP_KEY, encoded.toString());
-                    dialog.dismiss();
-                    onSaved.run();
-                }
-                else {
-                    System.arraycopy(previousMap, 0, map, 0, map.length);
-                    config.clear();
-                    config.putAll(previousConfig);
-                }
-                return true;
-            }
-        });
-        dialog.show();
-        styleDialogWindow(dialog, 500, 280);
-        focusWhenReady(cancel);
-    }
-
-    boolean isGamepadKey(KeyEvent event, int key) {
-        if (KeyEvent.isGamepadButton(key)) return true;
-        int sources = event.getSource();
-        InputDevice device = event.getDevice();
-        if (device != null) sources |= device.getSources();
-        return (sources & InputDevice.SOURCE_GAMEPAD) == InputDevice.SOURCE_GAMEPAD
-                || (sources & InputDevice.SOURCE_DPAD) == InputDevice.SOURCE_DPAD;
-    }
-
-    int[] readGamepadMap() {
-        String encoded = config.get(MAP_KEY);
-        if (encoded != null) {
-            String[] fields = encoded.split(",", -1);
-            if (fields.length == MAP_ACTIONS_ES.length) try {
-                int[] result = new int[fields.length];
-                boolean valid = true;
-                for (int i = 0; i < fields.length; i++) {
-                    result[i] = canonicalKey(Integer.parseInt(fields[i]));
-                    if (result[i] <= KeyEvent.KEYCODE_UNKNOWN) valid = false;
-                    for (int j = 0; j < i; j++) if (result[i] == result[j]) valid = false;
-                }
-                if (valid) return result;
-            } catch (NumberFormatException ignored) {}
-        }
-        boolean xbox = "1".equals(config.get("NX_GAMEPAD_LAYOUT"));
-        return new int[] {xbox ? KeyEvent.KEYCODE_BUTTON_A : KeyEvent.KEYCODE_BUTTON_B,
-                xbox ? KeyEvent.KEYCODE_BUTTON_B : KeyEvent.KEYCODE_BUTTON_A,
-                KeyEvent.KEYCODE_BUTTON_Y, KeyEvent.KEYCODE_BUTTON_X,
-                KeyEvent.KEYCODE_BUTTON_L1, KeyEvent.KEYCODE_BUTTON_R1, KeyEvent.KEYCODE_BUTTON_L2,
-                KeyEvent.KEYCODE_BUTTON_R2, KeyEvent.KEYCODE_BUTTON_START, KeyEvent.KEYCODE_BUTTON_SELECT,
-                KeyEvent.KEYCODE_BUTTON_THUMBL, KeyEvent.KEYCODE_BUTTON_THUMBR, KeyEvent.KEYCODE_DPAD_LEFT,
-                KeyEvent.KEYCODE_DPAD_UP, KeyEvent.KEYCODE_DPAD_RIGHT, KeyEvent.KEYCODE_DPAD_DOWN};
-    }
-
-    int canonicalKey(int key) {
-        switch (key) {
-            case KeyEvent.KEYCODE_BUTTON_1: return KeyEvent.KEYCODE_BUTTON_Y;
-            case KeyEvent.KEYCODE_BUTTON_2: return KeyEvent.KEYCODE_BUTTON_B;
-            case KeyEvent.KEYCODE_BUTTON_3: return KeyEvent.KEYCODE_BUTTON_A;
-            case KeyEvent.KEYCODE_BUTTON_4: return KeyEvent.KEYCODE_BUTTON_X;
-            case KeyEvent.KEYCODE_BUTTON_5: case KeyEvent.KEYCODE_BUTTON_C: return KeyEvent.KEYCODE_BUTTON_L2;
-            case KeyEvent.KEYCODE_BUTTON_6: case KeyEvent.KEYCODE_BUTTON_Z: return KeyEvent.KEYCODE_BUTTON_R2;
-            case KeyEvent.KEYCODE_BUTTON_7: return KeyEvent.KEYCODE_BUTTON_L1;
-            case KeyEvent.KEYCODE_BUTTON_8: return KeyEvent.KEYCODE_BUTTON_R1;
-            case KeyEvent.KEYCODE_BUTTON_9: return KeyEvent.KEYCODE_BUTTON_SELECT;
-            case KeyEvent.KEYCODE_BUTTON_10: case KeyEvent.KEYCODE_BUTTON_MODE: return KeyEvent.KEYCODE_BUTTON_START;
-            case KeyEvent.KEYCODE_BUTTON_11: return KeyEvent.KEYCODE_BUTTON_THUMBL;
-            case KeyEvent.KEYCODE_BUTTON_12: return KeyEvent.KEYCODE_BUTTON_THUMBR;
-            default: return key;
-        }
-    }
-
-    String gamepadKeyName(int key) {
-        return KeyEvent.keyCodeToString(key).replace("KEYCODE_BUTTON_", "")
-                .replace("KEYCODE_DPAD_", "D-pad ").replace("KEYCODE_", "");
-    }
-
-    void returnToLauncher() {
-        if (getIntent().getBooleanExtra("p5r_bookmark_mode", false)) {
-            finishAffinity();
-            return;
-        }
-        Intent i = new Intent(this, Launcher.class);
-        i.addFlags(Intent.FLAG_ACTIVITY_REORDER_TO_FRONT | Intent.FLAG_ACTIVITY_SINGLE_TOP);
-        startActivity(i);
-        finish();
+    @Override public boolean dispatchGenericMotionEvent(MotionEvent event) {
+        if (event.isFromSource(InputDevice.SOURCE_JOYSTICK) && event.getDevice() != null
+                && (Math.abs(event.getAxisValue(MotionEvent.AXIS_X)) > 0.55f
+                || Math.abs(event.getAxisValue(MotionEvent.AXIS_Y)) > 0.55f
+                || Math.abs(event.getAxisValue(MotionEvent.AXIS_HAT_X)) > 0.55f
+                || Math.abs(event.getAxisValue(MotionEvent.AXIS_HAT_Y)) > 0.55f)) showHints(true);
+        return super.dispatchGenericMotionEvent(event);
     }
 
     @Override
     public boolean dispatchKeyEvent(KeyEvent event) {
-        if (handleChoiceDialogKey(event)) return true;
+        if (getCurrentFocus() instanceof android.widget.EditText &&
+                (event.getKeyCode()==KeyEvent.KEYCODE_ENTER || event.getKeyCode()==KeyEvent.KEYCODE_NUMPAD_ENTER))
+            return super.dispatchKeyEvent(event);
+        if (event.getAction() == KeyEvent.ACTION_DOWN && (event.isFromSource(InputDevice.SOURCE_GAMEPAD)
+                || event.isFromSource(InputDevice.SOURCE_JOYSTICK) || (event.getDevice() != null
+                && ControllerStyles.isController(event.getDevice())))) showHints(true);
+        if (heldKey != null) {
+            if (event.getKeyCode() == heldCode && event.getAction() == KeyEvent.ACTION_UP)
+                releaseKey(event.isCanceled());
+            return true;
+        }
+        if (event.getAction() == KeyEvent.ACTION_DOWN && event.getRepeatCount() == 0) {
+            View target = P5Views.isBackKey(this, event) ? back
+                    : P5Views.isConfirmKey(this, event) ? getCurrentFocus() : null;
+            if ((target == back || target == saveButton) && target.isEnabled()) {
+                heldKey = target;
+                heldCode = event.getKeyCode();
+                ((P5Feedback.Press)target.getTag()).begin();
+                return true;
+            }
+        }
+        if (getCurrentFocus() instanceof OptionStrip) {
+            OptionStrip control = (OptionStrip) getCurrentFocus();
+            int code = event.getKeyCode();
+            boolean arrow = code == KeyEvent.KEYCODE_DPAD_LEFT || code == KeyEvent.KEYCODE_DPAD_RIGHT;
+            if (arrow || P5Views.isConfirmKey(this, event)) {
+                if (event.getAction() == KeyEvent.ACTION_DOWN && event.getRepeatCount() == 0) {
+                    if (arrow) control.step(code == KeyEvent.KEYCODE_DPAD_LEFT ? -1 : 1);
+                    else control.cycle();
+                }
+                return true;
+            }
+        }
         int key = event.getKeyCode();
         if (key == KeyEvent.KEYCODE_BUTTON_L1 || key == KeyEvent.KEYCODE_BUTTON_7
                 || key == KeyEvent.KEYCODE_BUTTON_R1 || key == KeyEvent.KEYCODE_BUTTON_8) {
             if (event.getAction() == KeyEvent.ACTION_DOWN && event.getRepeatCount() == 0) {
                 int direction = key == KeyEvent.KEYCODE_BUTTON_L1 || key == KeyEvent.KEYCODE_BUTTON_7 ? -1 : 1;
-                selectedCategory = (selectedCategory + direction + categories.length) % categories.length;
-                refreshCategories();
-                showCategory();
-                scrollCategoryIntoView(categoryButtons.get(selectedCategory));
-                focusFirstSetting();
+                if (cheats != null) { cheats.switchTab(direction); return true; }
+                int index = back.hasFocus() ? -1 : selectedCategory;
+                int next = (index + direction + categories.length + 2) % (categories.length + 1) - 1;
+                if (next == -1) {
+                    P5Feedback.tab(this);
+                    back.requestFocus();
+                    return true;
+                }
+                selectCategory(next);
             }
+            return true;
+        }
+        if (cheats != null && (key == KeyEvent.KEYCODE_DPAD_UP || key == KeyEvent.KEYCODE_DPAD_DOWN)) {
+            if (event.getAction()==KeyEvent.ACTION_DOWN) cheats.move(key==KeyEvent.KEYCODE_DPAD_DOWN?1:-1);
+            return true;
+        }
+        if (cheats != null && (key == KeyEvent.KEYCODE_DPAD_LEFT || key == KeyEvent.KEYCODE_DPAD_RIGHT)) {
+            if (event.getAction() == KeyEvent.ACTION_DOWN) cheats.switchTab(key == KeyEvent.KEYCODE_DPAD_RIGHT ? 1 : -1);
             return true;
         }
         if (key == KeyEvent.KEYCODE_DPAD_UP || key == KeyEvent.KEYCODE_DPAD_DOWN) {
@@ -898,89 +1115,73 @@ public final class PauseActivity extends Activity {
                 moveVertical(key == KeyEvent.KEYCODE_DPAD_DOWN ? 1 : -1);
             return true;
         }
-        if (key == KeyEvent.KEYCODE_BUTTON_A) {
+        if (P5Views.isConfirmKey(this, event)) {
             if (event.getAction() == KeyEvent.ACTION_DOWN && event.getRepeatCount() == 0) {
                 View focus = getCurrentFocus();
-                if (focus != null && focus.isEnabled() && focus.isClickable()) focus.performClick();
+                if (cheats != null && focus instanceof android.widget.ListView) cheats.confirm();
+                else activate(focus);
             }
             return true;
         }
-        if (key == KeyEvent.KEYCODE_BUTTON_B || key == KeyEvent.KEYCODE_BACK || key == KeyEvent.KEYCODE_ESCAPE) {
-            if (event.getAction() == KeyEvent.ACTION_DOWN && event.getRepeatCount() == 0) finish();
+        if (P5Views.isBackKey(this, event)) {
             return true;
         }
         return super.dispatchKeyEvent(event);
     }
 
-    @Override public void onBackPressed() { finish(); }
+    @Override public void onBackPressed() { activate(back); }
 
     Button actionButton(String label, boolean selected) {
         Button b = new Button(this);
         b.setText(label);
         b.setAllCaps(false);
         b.setTextColor(selected ? Color.BLACK : WHITE);
-        b.setTextSize(16);
+        b.setTextSize(android.util.TypedValue.COMPLEX_UNIT_PX, dp(16));
         b.setTypeface(P5Theme.condensedBold());
         b.setMinHeight(dp(48));
+        b.setPadding(dp(16), 0, dp(16), 0);
         b.setFocusable(true);
         b.setFocusableInTouchMode(true);
-        b.setTag(Boolean.valueOf(selected));
         b.setBackground(menuButtonBackground(selected));
-        b.setOnFocusChangeListener(new View.OnFocusChangeListener() {
-            @Override public void onFocusChange(View view, boolean focused) {
-                boolean active = Boolean.TRUE.equals(b.getTag());
-                styleMenuButton(b, active || focused);
-            }
-        });
-        // Keep D-pad focus for controllers, while making a touchscreen tap activate immediately.
-        // Android's focus-in-touch-mode can otherwise spend the first tap only moving focus on some devices.
-        b.setOnTouchListener(new View.OnTouchListener() {
-            private boolean pressed;
-
-            @Override public boolean onTouch(View view, MotionEvent event) {
-                switch (event.getActionMasked()) {
-                    case MotionEvent.ACTION_DOWN:
-                        pressed = b.isEnabled();
-                        if (pressed) {
-                            b.requestFocus();
-                            b.setPressed(true);
-                        }
-                        return true;
-                    case MotionEvent.ACTION_UP:
-                        boolean activate = pressed && b.isEnabled()
-                                && event.getX() >= 0 && event.getX() < b.getWidth()
-                                && event.getY() >= 0 && event.getY() < b.getHeight();
-                        pressed = false;
-                        b.setPressed(false);
-                        if (activate) b.performClick();
-                        return true;
-                    case MotionEvent.ACTION_CANCEL:
-                        pressed = false;
-                        b.setPressed(false);
-                        return true;
-                    default:
-                        return true;
-                }
-            }
-        });
+        b.setTag(new P5Feedback.Press(b));
         return b;
     }
 
-    void styleMenuButton(Button button, boolean selected) {
-        button.setTextColor(selected ? Color.BLACK : WHITE);
-        button.setBackground(menuButtonBackground(selected));
+    android.graphics.drawable.Drawable menuButtonBackground(boolean selected) {
+        return selected ? slab(WHITE, true) : keyFace(false);
     }
 
-    android.graphics.drawable.Drawable menuButtonBackground(boolean selected) {
-        GradientDrawable background = new GradientDrawable();
-        background.setColor(selected ? P5Theme.PAPER_WHITE : P5Theme.INK_ELEVATED);
-        background.setCornerRadius(dp(1));
-        background.setStroke(dp(selected ? 2 : 1), selected ? P5Theme.P5_RED : P5Theme.BORDER_SUBTLE);
-        return background;
+    android.graphics.drawable.Drawable slab(int color, boolean sticker) {
+        return new android.graphics.drawable.Drawable() {
+            final Paint ink = new Paint(Paint.ANTI_ALIAS_FLAG);
+            final Path path = new Path();
+            @Override public boolean isStateful() { return true; }
+            @Override protected boolean onStateChange(int[] state) { invalidateSelf(); return true; }
+            @Override public void draw(Canvas c) {
+                int w = getBounds().width(), h = getBounds().height();
+                int skew = sticker ? dp(16) : dp(7);
+                if (sticker) {
+                    P5Theme.setSlantedQuad(path, dp(3), dp(5), w, h, skew, skew);
+                    ink.setColor(Color.BLACK);
+                    c.drawPath(path, ink);
+                    P5Theme.setSlantedQuad(path, 0, 0, w-dp(6), h-dp(5), skew, skew);
+                    ink.setColor(Color.WHITE);
+                    c.drawPath(path, ink);
+                }
+                int pad = sticker ? dp(3) : 0;
+                P5Theme.setSlantedQuad(path, pad, pad, w-3*pad, h-3*pad, skew, skew);
+                ink.setColor(color);
+                for (int s : getState()) if (s == android.R.attr.state_pressed) ink.setColor(RED);
+                c.drawPath(path, ink);
+            }
+            @Override public void setAlpha(int alpha) {}
+            @Override public void setColorFilter(android.graphics.ColorFilter filter) { ink.setColorFilter(filter); }
+            @Override public int getOpacity() { return android.graphics.PixelFormat.TRANSLUCENT; }
+        };
     }
 
     void focusFirstSetting() {
-        View target = firstOptionButton != null ? firstOptionButton : resumeButton;
+        View target = firstOptionButton != null ? firstOptionButton : saveButton;
         // Transfer focus immediately: posting this lets the previously focused header button
         // (often "Salir") remain highlighted for a frame after an L1/R1 category change.
         if (!target.requestFocus()) focusWhenReady(target);
@@ -989,12 +1190,16 @@ public final class PauseActivity extends Activity {
     void moveVertical(int direction) {
         if (verticalNavigation.isEmpty()) return;
         int current = verticalNavigation.indexOf(getCurrentFocus());
-        int next = current < 0 ? (direction > 0 ? 0 : verticalNavigation.size() - 1)
-                : (current + direction + verticalNavigation.size()) % verticalNavigation.size();
+        int count = verticalNavigation.size();
+        int next = current < 0 ? (direction > 0 ? 1 : 0) : (current + direction + count) % count;
+        for (int i=0; i<count && !verticalNavigation.get(next).isEnabled(); i++)
+            next = (next + direction + count) % count;
         final View target = verticalNavigation.get(next);
-        target.requestFocus();
-        if (optionScroll != null) target.post(new Runnable() {
+        if (!target.requestFocus()) return;
+        P5Feedback.tick(this);
+        if (optionScroll != null && target != saveButton && target != bookmarkButton && target.getParent()!=sectionBar) target.post(new Runnable() {
             @Override public void run() {
+                if (!target.isAttachedToWindow() || !target.hasFocus()) return;
                 android.graphics.Rect rect = new android.graphics.Rect();
                 target.getDrawingRect(rect);
                 optionScroll.offsetDescendantRectToMyCoords(target, rect);
@@ -1029,7 +1234,7 @@ public final class PauseActivity extends Activity {
         TextView v = new TextView(this);
         v.setText(value);
         v.setTextColor(color);
-        v.setTextSize(size);
+        v.setTextSize(android.util.TypedValue.COMPLEX_UNIT_PX, dp(size));
         v.setTypeface(bold ? P5Theme.condensedBold() : P5Theme.bodyRegular());
         return v;
     }

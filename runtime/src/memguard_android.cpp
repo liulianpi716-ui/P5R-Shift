@@ -1,4 +1,4 @@
-// Memory guard (Android), as memguard_mac.cpp: the process's memory is checked every 250 ms, logged every 30 s, and
+// Memory guard (Android), as memguard_mac.cpp: the process's memory is checked every 2500 ms, logged every 30 s, and
 // past the limit the process ends at once, before the low-memory killer takes it (or the phone thrashes). The limit is
 // NX_MEM_LIMIT_GB (config.txt), else 60% of the phone's RAM.
 //
@@ -88,6 +88,14 @@ uint64_t memguard_overlap_ns(uint64_t from, uint64_t to) {
     return total;
 }
 
+// The game thread only publishes transitions. Coalesce bursts on the guard thread.
+static std::atomic<uint32_t> scene_epoch{0};
+static std::atomic<bool> trim_pending{false};
+
+void notify_scene_memory() { scene_epoch.fetch_add(1, std::memory_order_relaxed); }
+
+bool take_scene_cache_trim() { return trim_pending.exchange(false, std::memory_order_relaxed); }
+
 void start_memory_guard() {
     const char* e = std::getenv("NX_MEM_LIMIT_GB");
     double ram = double(sysconf(_SC_PHYS_PAGES)) * double(sysconf(_SC_PAGESIZE)) / double(1ull << 30);
@@ -101,7 +109,11 @@ void start_memory_guard() {
         return;
     }
     log("memory: guard at %.1f GB (the phone has %.1f GB), source %s", gb, ram, mode.c_str());
-    std::thread([limit, gb, mode] {
+    std::thread([limit, gb, mode, ram] {
+        const uint64_t low_kib = std::max<uint64_t>(768 * 1024, uint64_t(ram * 131072));
+        uint64_t previous = 0, next_trim = 0;
+        uint32_t last_scene = 0;
+        bool follow_up = false;
         uint64_t ticks = 0, peak = 0, read_ns = 0, read_max = 0;
         bool smaps = mode == "smaps" || mode == "ab";
         for (;;) {
@@ -118,6 +130,24 @@ void start_memory_guard() {
             r.end = t1;
             read_ns += t1 - t0, read_max = std::max(read_max, t1 - t0);
             if (f > peak) peak = f;
+            const uint32_t scene = scene_epoch.load(std::memory_order_relaxed);
+            const bool changed = scene != last_scene;
+            if (changed || follow_up) {
+                const uint64_t avail = kb_field("/proc/meminfo", "MemAvailable:");
+                const bool pressure = (avail && avail < low_kib) || f >= limit * 4 / 5;
+                const bool request = pressure && ticks >= next_trim;
+                if (request) {
+                    trim_pending.store(true, std::memory_order_relaxed);
+                    next_trim = ticks + 4;  // 4 x 2.5 seconds
+                }
+                log("memory: scene=%u changes=%u %s MiB prev=%llu now=%llu peak=%llu available=%llu trim=%d",
+                    scene, scene - last_scene, smaps ? "pss" : "rss", (unsigned long long)(previous >> 20),
+                    (unsigned long long)(f >> 20), (unsigned long long)(peak >> 20),
+                    (unsigned long long)(avail >> 10), int(request));
+                last_scene = scene;
+                follow_up = changed;
+            }
+            previous = f;
             if (++ticks % 12 == 0) {
                 log("memory: %.2f GB %s (peak %.2f GB, limit %.1f GB), read avg %.2f ms, max %.2f ms",
                     double(f) / double(1ull << 30), smaps ? "Pss (smaps)" : "resident (statm)",

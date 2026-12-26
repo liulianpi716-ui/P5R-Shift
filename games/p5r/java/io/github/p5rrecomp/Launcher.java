@@ -1,12 +1,17 @@
 package io.github.p5rrecomp;
 
-import android.app.Activity;
-import android.app.DownloadManager;
+import android.app.Activity;import android.app.DownloadManager;
 import android.content.BroadcastReceiver;
+import android.content.IntentFilter;
+import java.io.InputStreamReader;
+import java.net.HttpURLConnection;
+import java.net.URL;
+import org.json.JSONArray;
+import org.json.JSONObject;
+import android.hardware.input.InputManager;
 import android.content.ClipData;
 import android.content.Context;
 import android.content.Intent;
-import android.content.IntentFilter;
 import android.content.SharedPreferences;
 import android.content.pm.ShortcutInfo;
 import android.content.pm.ShortcutManager;
@@ -49,12 +54,9 @@ import java.io.FileOutputStream;
 import java.io.FileReader;
 import java.io.FileWriter;
 import java.io.InputStream;
-import java.io.InputStreamReader;
 import java.io.IOException;
 import java.io.OutputStream;
 import java.io.StringReader;
-import java.net.HttpURLConnection;
-import java.net.URL;
 import javax.xml.parsers.DocumentBuilderFactory;
 import javax.xml.transform.OutputKeys;
 import javax.xml.transform.TransformerFactory;
@@ -71,8 +73,6 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
-import org.json.JSONArray;
-import org.json.JSONObject;
 
 /**
  * Persona 5 Royal Android Launcher — Reworked Landscape Command Deck (Direction A: P5 Pause / Calling Card).
@@ -80,10 +80,6 @@ import org.json.JSONObject;
  */
 public class Launcher extends Activity {
     static final String DATA = "Persona 5 Royal";
-    private static final String GAMEPAD_MAP_KEY = "NX_GAMEPAD_MAP";
-    private static final String[] GAMEPAD_ACTIONS = {"A", "B", "X", "Y", "L", "R", "ZL", "ZR", "+", "−", "L3", "R3",
-            "D-pad ←", "D-pad ↑", "D-pad →", "D-pad ↓"};
-
     static final int TAB_PLAY = 0;
     static final int TAB_DISPLAY = 1;
     static final int TAB_PERFORMANCE = 2;
@@ -91,13 +87,16 @@ public class Launcher extends Activity {
     static final int TAB_FILES = 4;
     static final int TAB_CREDITS = 5;
     static final int TAB_COUNT = 6;
+
     private static final int UPDATE_PERMISSION_REQUEST = 10;
     private static final String RELEASES_API =
             "https://api.github.com/repos/liulianpi716-ui/P5R-Shift/releases?per_page=100";
-
     static final int PICK_ZIP = 1, PICK_FOLDER = 2, PICK_GAME = 3, PICK_KEYS = 4,
             PICK_ICON = 5, PREPARE = 6, PICK_CPK = 7, PICK_DRIVER = 8, PICK_WALLPAPER = 9;
 
+    static final String[] FPS_VALUES = {"30", "60", "90", "120"};
+    static final String[] FPS_LABELS_ES = {"30 FPS", "60 FPS", "90 FPS (experimental)", "120 FPS (experimental)"};
+    static final String[] FPS_LABELS_EN = {"30 FPS", "60 FPS", "90 FPS (Experimental)", "120 FPS (Experimental)"};
     static final String[] RESOLUTIONS = {"360p", "480p", "540p", "720p", "1080p", "1440p", "2160p"};
     static final String[] RESOLUTION_LABELS = {"360P", "480P", "540P", "720P", "1080P", "2K", "4K"};
 
@@ -175,6 +174,7 @@ public class Launcher extends Activity {
     private TextView heroStatusTitle;
     private TextView heroStatusBody;
     private P5Views.AngledRowLayout heroStatusCard;
+
     private P5Views.AngledRowLayout updateNotice;
     private TextView updateNoticeTitle;
     private TextView updateNoticeBody;
@@ -184,7 +184,6 @@ public class Launcher extends Activity {
     private long updateDownloadId = -1;
     private BroadcastReceiver updateDownloadReceiver;
     private boolean waitingForUpdatePermission;
-
     // Live spec badges on Home screen
     private P5Views.SpecBadge specRes;
     private P5Views.SpecBadge specView;
@@ -209,12 +208,40 @@ public class Launcher extends Activity {
     private Bitmap currentWallpaperBmp;
     private boolean hasPausedOnce = false;
     private boolean launchingGame = false;
+    private int controllerRowStart;
+    private final ControllerStyles.Listener controllerListener = new ControllerStyles.Listener(this::refreshControllers);
     private P5Views.IntroOverlayView introOverlay;
     private P5Views.LaunchSlashOverlayView launchOverlay;
 
     String t(String spanish, String english) { return Lang.t(spanish, english); }
 
-    String label(Option o) { return t(o.labelsEs[o.pick], o.labelsEn[o.pick]); }
+    String label(Option o) {
+        if ("NX_P5R_PAD_STYLE".equals(o.key)) {
+            String id = TouchDeck.active(config);
+            if (id.startsWith("user_")) return TouchDeck.displayName(config, id);
+        }
+        return t(o.labelsEs[o.pick], o.labelsEn[o.pick]);
+    }
+
+    void showDeckPicker(Option o) {
+        List<String> ids = TouchDeck.ids(config);
+        String[] names = java.util.Arrays.copyOf(labelsOf(o), ids.size());
+        for (int i = o.values.length; i < ids.size(); i++)
+            names[i] = TouchDeck.displayName(config, ids.get(i));
+        P5Views.showPickerDialog(this, t(o.es, o.en), names, ids.indexOf(TouchDeck.active(config)), index -> {
+            String id = ids.get(index);
+            load();
+            if (TouchDeck.active(config).equals(id)) return;
+            try {
+                TouchDeck.load(config, id).save(config);
+                if (!writeConfig(new File(dataDir(), "config.txt"), config))
+                    Toast.makeText(this, "布局保存失败", Toast.LENGTH_SHORT).show();
+            } catch (IllegalArgumentException invalid) {
+                Toast.makeText(this, "布局数据无效", Toast.LENGTH_SHORT).show();
+            }
+            refresh();
+        }, o.values.length);
+    }
 
     String[] labelsOf(Option o) {
         String[] out = new String[o.values.length];
@@ -759,7 +786,8 @@ public class Launcher extends Activity {
     // ---- data validation ----
 
     boolean hasData() {
-        return new File(dataDir(), "exefs/main").canRead() || new File(dataDir(), "analysis/main.bin").canRead();
+        return new File(dataDir(), "exefs/main").canRead()
+                || (!getPackageName().endsWith(".nce") && new File(dataDir(), "analysis/main.bin").canRead());
     }
 
     static final String[] KNOWN_BUILDS = {
@@ -805,7 +833,7 @@ public class Launcher extends Activity {
         P5Feedback.setSfxEnabled(launcherSfxEnabled());
         P5Feedback.setHapticsEnabled(launcherHapticsEnabled());
         writeDefaultConfigIfMissing();  // 全新安装：首次启动写入调好的默认画质
-        initOptions();
+        initOptions(options);
         boolean playIntro = (state == null);
         buildUi(playIntro);
         loadWallpaper();
@@ -870,6 +898,7 @@ public class Launcher extends Activity {
     @Override
     protected void onPause() {
         super.onPause();
+        getSystemService(InputManager.class).unregisterInputDeviceListener(controllerListener);
         hasPausedOnce = true;
         if (bgView != null) bgView.setHostResumed(false);
         stickDirX = 0;
@@ -880,6 +909,7 @@ public class Launcher extends Activity {
     @Override
     protected void onResume() {
         super.onResume();
+        getSystemService(InputManager.class).registerInputDeviceListener(controllerListener, null);
         if (waitingForUpdatePermission) {
             waitingForUpdatePermission = false;
             if (canRequestPackageInstalls()) beginUpdateDownload();
@@ -896,6 +926,7 @@ public class Launcher extends Activity {
         writeDefaultConfigIfMissing();
         autoLockIfPossible();
         refresh();
+        refreshControllers();
         if (bgView != null) {
             bgView.setHostResumed(true);
             if (hasPausedOnce) bgView.triggerSlash();
@@ -928,7 +959,7 @@ public class Launcher extends Activity {
                         | View.SYSTEM_UI_FLAG_FULLSCREEN);
     }
 
-    private void initOptions() {
+    static void initOptions(List<Option> options) {
         // DISPLAY (Resolution & Scaling -> Image Enhancement -> Widescreen & Framing -> Language)
         options.add(new Option(TAB_DISPLAY, "RESOLUTION",
                 "Resolución 3D", "3D Resolution",
@@ -997,11 +1028,9 @@ public class Launcher extends Activity {
         // PERFORMANCE (Engine & Pacing -> Visual Quality -> Diagnostics)
         options.add(new Option(TAB_PERFORMANCE, "NX_FPS_CAP",
                 "Límite de FPS", "Frame Rate Cap",
-                "30 fps es estable; 60 fps es experimental",
-                "30 fps target for stability; 60 fps is experimental",
-                new String[] {"30", "60"},
-                new String[] {"30 FPS", "60 FPS"},
-                new String[] {"30 FPS", "60 FPS"}, 0, false));
+                "90 y 120 FPS solo están disponibles en algunas escenas. Reinicia el juego para aplicar los cambios.",
+                "90 and 120 FPS are available in some scenes. Restart the game to apply changes.",
+                FPS_VALUES, FPS_LABELS_ES, FPS_LABELS_EN, 0, true));
         options.add(new Option(TAB_PERFORMANCE, "NX_REPLAY_THREAD",
                 "Hilo de replay asíncrono", "Async Replay Thread",
                 "Separa la grabación de comandos del replay de Vulkan (más FPS)",
@@ -1116,18 +1145,11 @@ public class Launcher extends Activity {
                 new String[] {"50%", "75%", "100%", "125%", "150%", "175%", "200%", "225%", "250%", "275%", "300%"},
                 new String[] {"50%", "75%", "100%", "125%", "150%", "175%", "200%", "225%", "250%", "275%", "300%"},
                 new String[] {"50%", "75%", "100%", "125%", "150%", "175%", "200%", "225%", "250%", "275%", "300%"}, 2, true));
-        String[] touchCameraSensitivityValues = new String[11];
-        String[] touchCameraSensitivityLabels = new String[11];
-        for (int i = 0; i < 11; i++) {
-            int percent = i * 25;
-            touchCameraSensitivityValues[i] = Integer.toString((int) Math.round(percent * 2.5));
-            touchCameraSensitivityLabels[i] = Integer.toString(percent) + "%";
-        }
         options.add(new Option(TAB_CONTROLS, "NX_TOUCH_CAMERA_SENS",
                 "Sensibilidad táctil de cámara", "Touch View Sensitivity",
                 "Cuánto gira la cámara con el mismo movimiento del dedo",
                 "How far the camera turns for the same finger movement",
-                touchCameraSensitivityValues, touchCameraSensitivityLabels, touchCameraSensitivityLabels, 4, true));
+                TOUCH_SENS_VALUES, TOUCH_SENS_LABELS, TOUCH_SENS_LABELS, 6, true));
         options.add(new Option(TAB_CONTROLS, "NX_CAMERA_MODE",
                 "Modo de control de c谩mara", "Camera Control Mode",
                 "El modo táctil usa el ratón y oculta la rueda derecha; conserva el stick izquierdo y los botones",
@@ -1143,21 +1165,33 @@ public class Launcher extends Activity {
                 new String[] {"NO", "SÍ"},
                 new String[] {"OFF", "ON"}, 0, false));
         options.add(new Option(TAB_CONTROLS, "NX_GAMEPAD_LAYOUT",
-                "Distribución del mando físico", "Physical Gamepad Layout",
-                "Mapeo de botones A/B/X/Y para mandos Bluetooth o USB",
-                "Face button mapping for Bluetooth / USB controllers",
+                "Distribución de mando no reconocido", "Unrecognized Controller Layout",
+                "Solo para mandos sin identificar. Elige la posición de A y B.",
+                "Only for unidentified controllers. Choose the A/B layout.",
                 new String[] {"0", "1"},
                 new String[] {"NINTENDO", "XBOX / PC"},
                 new String[] {"NINTENDO", "XBOX / PC"}, 0, false));
+        options.add(new Option(TAB_CONTROLS, "NX_P5R_PROMPT_STYLE",
+                "Iconos de botones en el juego", "In-Game Button Icons",
+                "Automático sigue la entrada activa. Una selección fija solo cambia los iconos.",
+                "Auto follows the active input. A fixed choice changes icons only.",
+                new String[] {"auto", "switch", "xbox", "ps4", "ps5", "keyboard"},
+                new String[] {"Automático", "Switch", "Xbox", "PS4", "PS5", "Teclado"},
+                new String[] {"Automatic", "Switch", "Xbox", "PS4", "PS5", "Keyboard"}, 0, true));
         options.add(new Option(TAB_CONTROLS, "NX_P5R_PAD_STYLE",
                 "Estilo de botones táctiles", "Virtual Button Style",
-                "Estilo táctil e indicaciones iniciales. Usa un mando para cambiar las indicaciones.",
-                "Touch skin and initial prompts. Controller input switches prompts.",
+                "Elige el aspecto y la distribución de los botones en pantalla.",
+                "Choose the on-screen button appearance and layout.",
                 PadStyle.VALUES, new String[]{"Switch","Xbox","PS4","PS5","Teclado"}, PadStyle.LABELS, 1, true));
         options.add(new Option(TAB_CONTROLS, "NX_P5R_SKIP_INTRO",
                 "Saltar introducción", "Skip Startup Intro",
                 "Pulsa para saltar logos y vídeos antes del título. Las pantallas de red se mantienen.",
                 "Skips startup logos and movies. Network screens and the title remain manual.",
+                new String[] {"0", "1"}, new String[] {"OFF", "ON"}, new String[] {"OFF", "ON"}, 0, false));
+        options.add(new Option(TAB_CONTROLS, "NX_P5R_CHEATS",
+                "Modo de trucos", "Cheat Mode",
+                "Permite usar funciones de trucos dentro del juego. Se recomienda guardar una copia de la partida.",
+                "Allows cheat features in game. It is recommended to keep a separate save.",
                 new String[] {"0", "1"}, new String[] {"OFF", "ON"}, new String[] {"OFF", "ON"}, 0, false));
     }
 
@@ -1244,8 +1278,8 @@ public class Launcher extends Activity {
             root.addView(introOverlay, new FrameLayout.LayoutParams(
                     FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT));
         }
-        buildUpdateNotice(root);
 
+        buildUpdateNotice(root);
         setContentView(root);
         selectTab(TAB_PLAY, false);
     }
@@ -1514,6 +1548,7 @@ public class Launcher extends Activity {
         int before = list.getChildCount();
         Option touchShow = findOption("NX_TOUCH_SHOW");
         if (touchShow != null) addOptionRow(list, touchShow);
+        addOptionRow(list, findOption("NX_P5R_PROMPT_STYLE"));
         Option touchStyle = findOption("NX_P5R_PAD_STYLE");
         if (touchStyle != null) addOptionRow(list, touchStyle);
 
@@ -1534,38 +1569,14 @@ public class Launcher extends Activity {
         tagSubTabFrom(list, before, 0);
 
         for (Option o : options) {
-            if (o.tab != TAB_CONTROLS || "NX_TOUCH_SHOW".equals(o.key) || "NX_P5R_PAD_STYLE".equals(o.key)) continue;
+            if (o.tab != TAB_CONTROLS || "NX_TOUCH_SHOW".equals(o.key) || "NX_P5R_PAD_STYLE".equals(o.key)
+                    || "NX_P5R_PROMPT_STYLE".equals(o.key)) continue;
             int sub = "NX_GAMEPAD_LAYOUT".equals(o.key) ? 1 : 0;
             int b = list.getChildCount();
             addOptionRow(list, o);
             tagSubTabFrom(list, b, sub);
         }
-        int gamepadRow = list.getChildCount();
-        addActionRow(list,
-                t("Configurar botones del mando", "Configure Gamepad Buttons"),
-                t("Asigna cada acción a un botón de tu mando Bluetooth o USB",
-                        "Assign each action to a button on your Bluetooth or USB controller"),
-                t("CONFIGURAR", "CONFIGURE"), new View.OnClickListener() {
-                    @Override public void onClick(View v) { openGamepadMapper(); }
-                }, null, null, true);
-        tagSubTabFrom(list, gamepadRow, 1);
-        int styleRow = list.getChildCount();
-        addActionRow(list, t("Estilo por mando", "Controller Prompt Style"),
-                t("Selecciona el estilo de cada mando conectado", "Choose a style for each connected controller"),
-                t("CONFIGURAR", "CONFIGURE"), new View.OnClickListener() {
-                    @Override public void onClick(View v) { openControllerStyles(); }
-                }, null, null, true);
-        tagSubTabFrom(list, styleRow, 1);
-        int actionRow = list.getChildCount();
-        addActionRow(list, t("Asignar acciones del mando", "Gamepad Action Bindings"),
-                t("Edita los botones del mando para cada acción", "Edit gamepad buttons for each action"),
-                t("EDITAR", "EDIT"), new View.OnClickListener() {
-                    @Override public void onClick(View v) {
-                        if (!hasAccess()) { askAccess(); return; }
-                        new GameActionEditor(Launcher.this).open();
-                    }
-                }, null, null, true);
-        tagSubTabFrom(list, actionRow, 1);
+        controllerRowStart = list.getChildCount();
         tabLists[TAB_CONTROLS] = list;
         tabScrolls[TAB_CONTROLS] = scroll;
         scroll.addView(list);
@@ -1575,153 +1586,37 @@ public class Launcher extends Activity {
         return col;
     }
 
-    private int canonicalGamepadKey(int keyCode) {
-        switch (keyCode) {
-            case KeyEvent.KEYCODE_BUTTON_1: return KeyEvent.KEYCODE_BUTTON_Y;
-            case KeyEvent.KEYCODE_BUTTON_2: return KeyEvent.KEYCODE_BUTTON_B;
-            case KeyEvent.KEYCODE_BUTTON_3: return KeyEvent.KEYCODE_BUTTON_A;
-            case KeyEvent.KEYCODE_BUTTON_4: return KeyEvent.KEYCODE_BUTTON_X;
-            case KeyEvent.KEYCODE_BUTTON_5: case KeyEvent.KEYCODE_BUTTON_C: return KeyEvent.KEYCODE_BUTTON_L2;
-            case KeyEvent.KEYCODE_BUTTON_6: case KeyEvent.KEYCODE_BUTTON_Z: return KeyEvent.KEYCODE_BUTTON_R2;
-            case KeyEvent.KEYCODE_BUTTON_7: return KeyEvent.KEYCODE_BUTTON_L1;
-            case KeyEvent.KEYCODE_BUTTON_8: return KeyEvent.KEYCODE_BUTTON_R1;
-            case KeyEvent.KEYCODE_BUTTON_9: return KeyEvent.KEYCODE_BUTTON_SELECT;
-            case KeyEvent.KEYCODE_BUTTON_10: case KeyEvent.KEYCODE_BUTTON_MODE: return KeyEvent.KEYCODE_BUTTON_START;
-            case KeyEvent.KEYCODE_BUTTON_11: return KeyEvent.KEYCODE_BUTTON_THUMBL;
-            case KeyEvent.KEYCODE_BUTTON_12: return KeyEvent.KEYCODE_BUTTON_THUMBR;
-            default: return keyCode;
+    private void refreshControllers() {
+        LinearLayout list = tabLists[TAB_CONTROLS];
+        while (list.getChildCount() > controllerRowStart) {
+            rowSubTabs.remove(list.getChildAt(controllerRowStart));
+            list.removeViewAt(controllerRowStart);
         }
-    }
-
-    private int[] defaultGamepadMap() {
-        Option layout = findOption("NX_GAMEPAD_LAYOUT");
-        boolean xbox = layout != null && layout.pick == 1;
-        return new int[] {xbox ? KeyEvent.KEYCODE_BUTTON_A : KeyEvent.KEYCODE_BUTTON_B,
-                xbox ? KeyEvent.KEYCODE_BUTTON_B : KeyEvent.KEYCODE_BUTTON_A,
-                KeyEvent.KEYCODE_BUTTON_Y, KeyEvent.KEYCODE_BUTTON_X,
-                KeyEvent.KEYCODE_BUTTON_L1, KeyEvent.KEYCODE_BUTTON_R1,
-                KeyEvent.KEYCODE_BUTTON_L2, KeyEvent.KEYCODE_BUTTON_R2,
-                KeyEvent.KEYCODE_BUTTON_START, KeyEvent.KEYCODE_BUTTON_SELECT,
-                KeyEvent.KEYCODE_BUTTON_THUMBL, KeyEvent.KEYCODE_BUTTON_THUMBR,
-                KeyEvent.KEYCODE_DPAD_LEFT, KeyEvent.KEYCODE_DPAD_UP,
-                KeyEvent.KEYCODE_DPAD_RIGHT, KeyEvent.KEYCODE_DPAD_DOWN};
-    }
-
-    private int[] readGamepadMap() {
-        String saved = config.get(GAMEPAD_MAP_KEY);
-        if (saved != null) {
-            String[] fields = saved.split(",", -1);
-            if (fields.length == GAMEPAD_ACTIONS.length) {
-                int[] map = new int[fields.length];
-                boolean valid = true;
-                try {
-                    for (int i = 0; i < fields.length; i++) {
-                        map[i] = canonicalGamepadKey(Integer.parseInt(fields[i]));
-                        if (map[i] <= KeyEvent.KEYCODE_UNKNOWN) valid = false;
-                        for (int j = 0; j < i; j++) if (map[i] == map[j]) valid = false;
-                    }
-                } catch (NumberFormatException e) { valid = false; }
-                if (valid) return map;
-            }
-        }
-        return defaultGamepadMap();
-    }
-
-    private String gamepadKeyName(int keyCode) {
-        return KeyEvent.keyCodeToString(keyCode).replace("KEYCODE_BUTTON_", "")
-                .replace("KEYCODE_DPAD_", "D-pad ").replace("KEYCODE_", "");
-    }
-
-    private String encodeGamepadMap(int[] map) {
-        StringBuilder value = new StringBuilder();
-        for (int i = 0; i < map.length; i++) {
-            if (i > 0) value.append(',');
-            value.append(map[i]);
-        }
-        return value.toString();
-    }
-
-    private void openGamepadMapper() {
-        if (!hasAccess()) { askAccess(); return; }
-        load();
-        showGamepadMapper(readGamepadMap());
-    }
-
-    private void openControllerStyles() {
+        String title = t("Tipo de mando", "Controller Type");
         List<InputDevice> devices = ControllerStyles.connected(this);
+        String[] labels = {t("Automático", "Automatic"), "Switch", "Xbox", "PS4", "PS5", t("Teclado", "Keyboard")};
         if (devices.isEmpty()) {
-            Toast.makeText(this, t("No hay mandos conectados", "No controllers connected"), Toast.LENGTH_SHORT).show();
-            return;
+            int selected = ControllerStyles.preference(this, null) + 1;
+            addActionRow(list, title, t("Automático", "Automatic"), labels[selected] + " ▾",
+                    v -> P5Views.showPickerDialog(this, title, labels, selected, index -> {
+                        ControllerStyles.save(this, null, index - 1);
+                        refreshControllers();
+                    }), null, null, true);
         }
-        String[] names = new String[devices.size()];
-        for (int i = 0; i < names.length; i++) names[i] = ControllerStyles.description(this, devices.get(i));
-        P5Views.showPickerDialog(this, t("MANDOS CONECTADOS", "CONNECTED CONTROLLERS"), names, 0,
-                new P5Views.OnModalPick() {
-                    @Override public void onPick(int index) {
-                        final InputDevice device = devices.get(index);
-                        String[] styles = {t("Automático", "Automatic"), "Switch", "Xbox", "PS4", "PS5", t("Teclado", "Keyboard")};
-                        int current = ControllerStyles.preference(Launcher.this, device) + 1;
-                        P5Views.showPickerDialog(Launcher.this, device.getName(), styles, current,
-                                new P5Views.OnModalPick() {
-                                    @Override public void onPick(int style) {
-                                        ControllerStyles.save(Launcher.this, device, style - 1);
-                                    }
-                                });
-                    }
-                });
-    }
-
-    private String mapTarget(int action) {
-        return PadStyle.key(GAMEPAD_ACTIONS[action], "1".equals(config.get("NX_GAMEPAD_LAYOUT")) ? "xbox" : "switch");
-    }
-
-    private void showGamepadMapper(final int[] map) {
-        String[] rows = new String[GAMEPAD_ACTIONS.length + 1];
-        for (int i = 0; i < GAMEPAD_ACTIONS.length; i++)
-            rows[i] = mapTarget(i) + "   ·   " + gamepadKeyName(map[i]);
-        rows[GAMEPAD_ACTIONS.length] = t("Restaurar asignación predeterminada", "Restore Default Mapping");
-        P5Views.showPickerDialog(this, t("MANDO · ASIGNAR BOTONES", "GAMEPAD · BUTTON MAPPING"), rows, 0,
-                new P5Views.OnModalPick() {
-                    @Override public void onPick(int index) {
-                        if (index == GAMEPAD_ACTIONS.length) {
-                            load();
-                            config.remove(GAMEPAD_MAP_KEY);
-                            if (writeConfig(new File(dataDir(), "config.txt"), config)) {
-                                Toast.makeText(Launcher.this, t("Asignación restaurada", "Default mapping restored"), Toast.LENGTH_SHORT).show();
-                            } else {
-                                P5Views.showMessageDialog(Launcher.this, t("Error", "Error"),
-                                        t("No se pudo guardar la configuración.", "Could not save the configuration."),
-                                        t("ACEPTAR", "OK"), null, null, null, null);
-                            }
-                            return;
-                        }
-                        captureGamepadButton(map, index);
-                    }
-                });
-    }
-
-    private void captureGamepadButton(final int[] map, final int action) {
-        P5Views.showGamepadCaptureDialog(this,
-                t("ASIGNAR · " + mapTarget(action), "ASSIGN · " + mapTarget(action)),
-                t("Pulsa el botón físico que quieres asignar.\n\nB / Atrás cancela.",
-                        "Press the physical button to assign.\n\nB / Back cancels."),
-                new P5Views.OnGamepadKeyCapture() {
-                    @Override public void onCapture(int keyCode) {
-                        keyCode = canonicalGamepadKey(keyCode);
-                        int previous = map[action];
-                        for (int i = 0; i < map.length; i++) if (i != action && map[i] == keyCode) map[i] = previous;
-                        map[action] = keyCode;
-                        load();
-                        config.put(GAMEPAD_MAP_KEY, encodeGamepadMap(map));
-                        if (!writeConfig(new File(dataDir(), "config.txt"), config)) {
-                            P5Views.showMessageDialog(Launcher.this, t("Error", "Error"),
-                                    t("No se pudo guardar la asignación.", "Could not save the mapping."),
-                                    t("ACEPTAR", "OK"), null, null, null, null);
-                            return;
-                        }
-                        showGamepadMapper(map);
-                    }
-                });
+        for (InputDevice device : devices) {
+            int style = ControllerStyles.resolved(this, device);
+            int selected = ControllerStyles.preference(this, device) + 1;
+            String detail = style == ControllerStyles.AUTO ? t("Sin identificar", "Unrecognized") : labels[style + 1];
+            addActionRow(list, title, device.getName() + " · " + detail, labels[selected] + " ▾",
+                    v -> P5Views.showPickerDialog(this, device.getName(), labels, selected, index -> {
+                        ControllerStyles.save(this, device, index - 1);
+                        refreshControllers();
+                    }), null, null, true);
+        }
+        tagSubTabFrom(list, controllerRowStart, 1);
+        applySubTabVisibility(TAB_CONTROLS, activeSubTab[TAB_CONTROLS]);
+        syncOptionViews();
+        refreshControllerFocus(false);
     }
 
     private View buildFilesPanel() {
@@ -2065,7 +1960,7 @@ public class Launcher extends Activity {
                 t("Interfaz en chino simplificado y vibración táctil.", "Simplified Chinese interface and touch feedback."),
                 t("VER GITHUB", "OPEN GITHUB"),
                 v -> openCreditLink("https://github.com/qwqqvq123456/P5R-Android-Plus"), null, null, false);
-        addActionRow(list, "P5RP · liulianpi716-ui",
+        addActionRow(list, "P5R Shift · liulianpi716-ui",
                 t("Mantenimiento de esta versión.", "Maintainer of this edition."),
                 t("MI GITHUB", "MY GITHUB"),
                 v -> openCreditLink("https://github.com/liulianpi716-ui"), null, null, true);
@@ -2115,6 +2010,10 @@ public class Launcher extends Activity {
             btn.setOnClickListener(new View.OnClickListener() {
                 @Override
                 public void onClick(View v) {
+                    if ("NX_P5R_PAD_STYLE".equals(o.key)) {
+                        showDeckPicker(o);
+                        return;
+                    }
                     P5Views.showPickerDialog(Launcher.this, t(o.es, o.en), labelsOf(o), o.pick,
                             new P5Views.OnModalPick() {
                                 @Override
@@ -2126,6 +2025,7 @@ public class Launcher extends Activity {
                             });
                 }
             });
+            btn.preserveCase = "NX_P5R_PAD_STYLE".equals(o.key) || "NX_P5R_PROMPT_STYLE".equals(o.key);
             o.modalBtn = btn;
             row.addView(btn, new LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, dp(38)));
         } else {
@@ -2177,6 +2077,7 @@ public class Launcher extends Activity {
 
         P5Views.SlashButton b1 = new P5Views.SlashButton(this, btn1Label, highlight, 38);
         b1.setOnClickListener(click1);
+        b1.setEnabled(click1 != null);
         LinearLayout.LayoutParams lp1 = new LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.WRAP_CONTENT, dp(38));
         row.addView(b1, lp1);
@@ -2671,11 +2572,11 @@ public class Launcher extends Activity {
             onControllerHorizontal(1);
             return true;
         }
-        if (P5Views.isConfirmKey(keyCode)) {
+        if (P5Views.isConfirmKey(this, event)) {
             onControllerConfirm();
             return true;
         }
-        if (P5Views.isBackKey(keyCode)) {
+        if (P5Views.isBackKey(this, event)) {
             setControllerMode(true);
             if (activeTab != TAB_PLAY) {
                 P5Feedback.cancel(this);
@@ -2863,7 +2764,7 @@ public class Launcher extends Activity {
             if ("NX_MAX_ANISO".equals(o.key) && v == null) {
                 v = "auto";
             }
-            if ("NX_TOUCH_CAMERA_SENS".equals(o.key) && v == null) v = "250";
+            if ("NX_TOUCH_CAMERA_SENS".equals(o.key) && v == null) v = "375";
             for (int k = 0; v != null && k < o.values.length; k++) {
                 if (o.values[k].equals(v)) o.pick = k;
             }
@@ -3595,6 +3496,10 @@ public class Launcher extends Activity {
 
     // 全新安装时的默认配置：首次启动若没有 config.txt，就按这份写出，新玩家直接是调好的画质设置，
     // 不用自己逐项调。只在“完全没有 config.txt”时生效——已有的配置（无论多旧）一律不动。
+    // Preserve saved native gains. The previous 150% (375) is the new reference.
+    static final String[] TOUCH_SENS_VALUES = {"0", "63", "125", "188", "250", "313", "375", "438", "500", "563", "625"};
+    static final String[] TOUCH_SENS_LABELS = {"0%", "17%", "33%", "50%", "67%", "83%", "100%", "117%", "133%", "150%", "167%"};
+
     private static final String[] DEFAULT_CONFIG = {
         "RESOLUTION=1080p",
         "NX_HUD_RES=1080p",
@@ -3609,7 +3514,7 @@ public class Launcher extends Activity {
         "NX_FPS_CAP=60",
         "NX_REPLAY_THREAD=0",
         "NX_ASYNC_PIPELINES=2",
-        "GRAPHICS=sharp",
+        "GRAPHICS=high",
         "NX_SHADOWS=0",
         "NX_MALI_LOW_SHADOWS=0",
         "NX_DISABLE_BLOOM=1",
@@ -3623,10 +3528,10 @@ public class Launcher extends Activity {
         "NX_TOUCH_HAPTICS=0",
         "NX_STICK_SENSITIVITY=100",
         "NX_CAMERA_SENSITIVITY=100%",
-        "NX_TOUCH_CAMERA_SENS=250",
-        "NX_TOUCH_HIDE_MOUSE=0",
+        "NX_TOUCH_CAMERA_SENS=375",
+        "NX_TOUCH_HIDE_MOUSE=1",
         "NX_CAMERA_MODE=touch",
-        "NX_GAMEPAD_LAYOUT=1",
+        "NX_P5R_PROMPT_STYLE=auto",
         "NX_P5R_PAD_STYLE=xbox",
         "NX_P5R_SKIP_INTRO=0",
         "NX_STICK_DPAD_UD=0",
@@ -3643,8 +3548,7 @@ public class Launcher extends Activity {
         "NX_FSR_SHARP=0.00",
         "NX_TOUCH_PROFILE_VERSION=5",
         "NX_TOUCH_LAYOUT=" + PadStyle.preset("xbox", false),
-        "NX_MAX_ANISO=16",
-        "NX_LOD_BIAS=-0.5",
+        "NX_MAX_ANISO=4",
     };
 
     void writeDefaultConfigIfMissing() {
@@ -3666,25 +3570,13 @@ public class Launcher extends Activity {
         if (!dataDir().isDirectory()) return false;
         load();
         String previousStyle = PadStyle.current(config);
+        config.remove("NX_GAMEPAD_MAP");
         for (Option o : options) config.put(o.key, o.values[o.pick]);
         PadStyle.select(config, previousStyle);
         applyResolutionConfig(config);
         for (String k : new String[] {"RENDER_SCALE", "NX_ANISO_MAX", "NX_LOD_BIAS"}) config.remove(k);
         if ("auto".equals(config.get("NX_MAX_ANISO"))) config.remove("NX_MAX_ANISO");
-        final String sharpMode = config.get("SHARPEN_MODE");
-        config.put("NX_FSR", "fsr".equals(sharpMode) ? "1" : "0");
-        config.put("NX_CAS", "cas".equals(sharpMode) ? "1" : "0");
-        final String sharpStr = config.get("SHARPEN_STRENGTH");
-        if ("subtle".equals(sharpStr)) {
-            config.put("NX_CAS_STRENGTH", "0.42");
-            config.put("NX_FSR_SHARP", "0.60");
-        } else if ("strong".equals(sharpStr)) {
-            config.put("NX_CAS_STRENGTH", "1.00");
-            config.put("NX_FSR_SHARP", "0.00");
-        } else {
-            config.put("NX_CAS_STRENGTH", "0.72");
-            config.put("NX_FSR_SHARP", "0.25");
-        }
+        applySharpening(config);
         if ("1".equals(config.get("NX_ULTRAWIDE"))) config.put("NX_STRETCH", "0");
         final String preset = config.get("GRAPHICS");
         if ("low".equals(preset)) config.put("NX_LOD_BIAS", "1");
@@ -3971,6 +3863,23 @@ public class Launcher extends Activity {
         } catch (Exception e) {
             Toast.makeText(this, t("Error al exportar registros: " + e.getMessage(),
                     "Error exporting logs: " + e.getMessage()), Toast.LENGTH_LONG).show();
+        }
+    }
+
+    static void applySharpening(Map<String,String> config) {
+        final String sharpMode = config.get("SHARPEN_MODE");
+        config.put("NX_FSR", "fsr".equals(sharpMode) ? "1" : "0");
+        config.put("NX_CAS", "cas".equals(sharpMode) ? "1" : "0");
+        final String sharpStr = config.get("SHARPEN_STRENGTH");
+        if ("subtle".equals(sharpStr)) {
+            config.put("NX_CAS_STRENGTH", "0.42");
+            config.put("NX_FSR_SHARP", "0.60");
+        } else if ("strong".equals(sharpStr)) {
+            config.put("NX_CAS_STRENGTH", "1.00");
+            config.put("NX_FSR_SHARP", "0.00");
+        } else {
+            config.put("NX_CAS_STRENGTH", "0.72");
+            config.put("NX_FSR_SHARP", "0.25");
         }
     }
 }

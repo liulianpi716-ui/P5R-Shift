@@ -1,8 +1,6 @@
-// H batch (GPT 09 02_下一步实验.md §1): the local R32F clear barrier without the G observation record.
-// NX_R32F_CLEAR_BARRIER: only the exact value "1" inserts the one local barrier between the zero init clear and the
-// game's full-image clear of the same 1x1 R32F subresource. "0", unset and any other value leave the original
-// rendering path untouched (no record, no barrier, no extra per-clear work). No candidate table, no bind128
-// matching, no logs, no GPU readback: an unrecorded package has no runtime hit count.
+// P5R on Mali needs a local write dependency between the zero init and the game's clear
+// of the same 1x1 R32F exposure texture. NX_R32F_CLEAR_BARRIER=0 disables it for comparison,
+// =1 forces it on. The eligibility checks below still apply.
 #pragma once
 
 #include <cstdint>
@@ -10,9 +8,23 @@
 
 namespace nx::nvn::r32f {
 
-inline bool insert() {
-    const char* e = std::getenv("NX_R32F_CLEAR_BARRIER");
-    return e && e[0] == '1' && e[1] == 0;
+constexpr bool enabled(bool mali, const char* override_value) {
+    if (override_value) return override_value[0] == '1' && override_value[1] == 0;
+#ifdef NX_P5R
+    return mali;
+#else
+    (void)mali;
+    return false;
+#endif
+}
+
+#ifdef NX_P5R
+static_assert(enabled(true, nullptr), "P5R Mali exposure barrier must work without a config entry");
+#endif
+static_assert(!enabled(false, nullptr) && !enabled(true, "0") && enabled(false, "1") && !enabled(true, "10"));
+
+inline bool insert(bool mali) {
+    return enabled(mali, std::getenv("NX_R32F_CLEAR_BARRIER"));
 }
 
 // What fill_target reports about the zero initialisation it issued in THIS call (local return info, no global

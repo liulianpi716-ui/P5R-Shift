@@ -253,6 +253,9 @@ void debug_dump_add(uint64_t texture);  // nvn_debug.cpp: read back at the end o
 // <data>/frames/hud_<frame>_<texture>.bin (header: width, height, Vulkan format, bytes), to rebuild the composition
 // offline (the battle portrait's specks).
 void debug_hud_note(uint64_t target, const std::vector<uint64_t>& textures);
+#ifdef NX_P5R
+void sample_p5r_memory(uint64_t frame);
+#endif
 void debug_hud_dump(uint64_t frame);
 // In-memory runtime capture hotkey (works in NX_RELEASE builds when NX_ENABLE_LOG=1, e.g. Android 3-finger tap):
 // arms 1-frame draw trace + HUD texture dump + 2-frame presented PPM readback without file polling.

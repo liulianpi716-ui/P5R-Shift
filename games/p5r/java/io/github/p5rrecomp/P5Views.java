@@ -43,10 +43,6 @@ final class P5Views {
         sXboxGamepadLayout = xbox;
     }
 
-    static boolean isXboxGamepadLayout() {
-        return sXboxGamepadLayout;
-    }
-
     static void setControllerModeActive(boolean active) {
         sControllerMode = active;
     }
@@ -55,15 +51,24 @@ final class P5Views {
         return sControllerMode;
     }
 
-    static boolean isConfirmKey(int keyCode) {
-        if (keyCode == KeyEvent.KEYCODE_DPAD_CENTER || keyCode == KeyEvent.KEYCODE_ENTER
-                || keyCode == KeyEvent.KEYCODE_NUMPAD_ENTER) return true;
-        return sXboxGamepadLayout ? (keyCode == KeyEvent.KEYCODE_BUTTON_A) : (keyCode == KeyEvent.KEYCODE_BUTTON_B);
+    private static boolean xboxLayout(Context context, KeyEvent event) {
+        InputDevice device = event.getDevice();
+        if (!ControllerStyles.isController(device)) return sXboxGamepadLayout;
+        int style = ControllerStyles.resolved(context, device);
+        return style == ControllerStyles.AUTO ? sXboxGamepadLayout : style != ControllerStyles.SWITCH;
     }
 
-    static boolean isBackKey(int keyCode) {
+    static boolean isConfirmKey(Context context, KeyEvent event) {
+        int keyCode = event.getKeyCode();
+        if (keyCode == KeyEvent.KEYCODE_DPAD_CENTER || keyCode == KeyEvent.KEYCODE_ENTER
+                || keyCode == KeyEvent.KEYCODE_NUMPAD_ENTER) return true;
+        return xboxLayout(context, event) ? (keyCode == KeyEvent.KEYCODE_BUTTON_A) : (keyCode == KeyEvent.KEYCODE_BUTTON_B);
+    }
+
+    static boolean isBackKey(Context context, KeyEvent event) {
+        int keyCode = event.getKeyCode();
         if (keyCode == KeyEvent.KEYCODE_BACK || keyCode == KeyEvent.KEYCODE_ESCAPE) return true;
-        return sXboxGamepadLayout ? (keyCode == KeyEvent.KEYCODE_BUTTON_B) : (keyCode == KeyEvent.KEYCODE_BUTTON_A);
+        return xboxLayout(context, event) ? (keyCode == KeyEvent.KEYCODE_BUTTON_B) : (keyCode == KeyEvent.KEYCODE_BUTTON_A);
     }
 
     // ---- 1. Ransom-Cut / Calling-Card Masthead ("PERSONA 5" / "ROYAL") ----
@@ -309,6 +314,7 @@ final class P5Views {
     // ---- 3. Signature Cut-Paper Slash Action Button (PLAY / Secondary Actions) ----
 
     static final class SlashButton extends View {
+        boolean preserveCase;
         private String text;
         private final boolean primary; // true = massive crimson/white PLAY slab, false = compact action button
         private boolean warningStyle = false;
@@ -340,6 +346,7 @@ final class P5Views {
 
         void setText(String t) {
             this.text = t == null ? "" : t;
+            if (preserveCase) requestLayout();
             invalidate();
         }
 
@@ -541,7 +548,12 @@ final class P5Views {
             Paint.FontMetrics fm = textPaint.getFontMetrics();
             float base = (t + b) * 0.5f - (fm.ascent + fm.descent) * 0.5f;
             float cx = (l + r) * 0.5f + (primary && !warningStyle && primarySlashVisible ? 4 * d : 0f);
-            c.drawText(text.toUpperCase(java.util.Locale.ROOT), cx, base, textPaint);
+            if (preserveCase) {
+                float width = textPaint.measureText(text);
+                float available = Math.max(d, w - 32 * d);
+                if (available < width) textPaint.setTextSize(textPaint.getTextSize() * available / width);
+            }
+            c.drawText(preserveCase ? text : text.toUpperCase(java.util.Locale.ROOT), cx, base, textPaint);
         }
     }
 
@@ -1446,81 +1458,11 @@ final class P5Views {
         }
     }
 
-    interface OnGamepadKeyCapture { void onCapture(int keyCode); }
-
-    static void showGamepadCaptureDialog(final Context ctx, String title, String message,
-                                         final OnGamepadKeyCapture callback) {
-        final Dialog dlg = new Dialog(ctx);
-        dlg.requestWindowFeature(Window.FEATURE_NO_TITLE);
-        styleDialogWindow(dlg);
-        DialogFrameLayout frame = new DialogFrameLayout(ctx);
-        int screenW = ctx.getResources().getDisplayMetrics().widthPixels;
-        int contentW = Math.min(P5Theme.dpx(ctx, 430), screenW - P5Theme.dpx(ctx, 96));
-        frame.addView(new SectionHeaderView(ctx, title, ""),
-                new LinearLayout.LayoutParams(contentW, P5Theme.dpx(ctx, 42)));
-
-        TextView prompt = new TextView(ctx);
-        prompt.setText(message);
-        prompt.setTextColor(P5Theme.PAPER_WHITE);
-        prompt.setTypeface(P5Theme.bodyRegular());
-        prompt.setTextSize(14);
-        prompt.setLineSpacing(P5Theme.dp(ctx, 3), 1f);
-        prompt.setGravity(Gravity.CENTER);
-        prompt.setPadding(P5Theme.dpx(ctx, 8), P5Theme.dpx(ctx, 24), P5Theme.dpx(ctx, 8), P5Theme.dpx(ctx, 24));
-        prompt.setFocusableInTouchMode(true);
-        frame.addView(prompt, new LinearLayout.LayoutParams(contentW, LinearLayout.LayoutParams.WRAP_CONTENT));
-
-        SlashButton cancel = new SlashButton(ctx, "CANCELAR / BACK", false, 40);
-        cancel.setOnClickListener(new View.OnClickListener() {
-            @Override public void onClick(View v) { P5Feedback.cancel(ctx); dlg.dismiss(); }
-        });
-        LinearLayout actions = new LinearLayout(ctx);
-        actions.setGravity(Gravity.END);
-        actions.addView(cancel, new LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, P5Theme.dpx(ctx, 40)));
-        frame.addView(actions, new LinearLayout.LayoutParams(contentW, LinearLayout.LayoutParams.WRAP_CONTENT));
-
-        dlg.setOnKeyListener(new DialogInterface.OnKeyListener() {
-            @Override public boolean onKey(DialogInterface d, int keyCode, KeyEvent event) {
-                if (event.getAction() != KeyEvent.ACTION_DOWN || event.getRepeatCount() != 0) return true;
-                if (keyCode == KeyEvent.KEYCODE_BACK || keyCode == KeyEvent.KEYCODE_ESCAPE) {
-                    P5Feedback.cancel(ctx); dlg.dismiss(); return true;
-                }
-                InputDevice device = event.getDevice();
-                int sources = event.getSource() | (device == null ? 0 : device.getSources());
-                boolean gamepad = KeyEvent.isGamepadButton(keyCode)
-                        || (sources & InputDevice.SOURCE_GAMEPAD) == InputDevice.SOURCE_GAMEPAD
-                        || (sources & InputDevice.SOURCE_DPAD) == InputDevice.SOURCE_DPAD;
-                if (!gamepad) return false;
-                dlg.dismiss();
-                if (callback != null) callback.onCapture(keyCode);
-                return true;
-            }
-        });
-        prompt.setOnGenericMotionListener(new View.OnGenericMotionListener() {
-            @Override public boolean onGenericMotion(View view, MotionEvent event) {
-                if ((event.getSource() & InputDevice.SOURCE_JOYSTICK) != InputDevice.SOURCE_JOYSTICK) return false;
-                int code = 0;
-                if (event.getAxisValue(MotionEvent.AXIS_HAT_X) < -0.5f) code = KeyEvent.KEYCODE_DPAD_LEFT;
-                else if (event.getAxisValue(MotionEvent.AXIS_HAT_X) > 0.5f) code = KeyEvent.KEYCODE_DPAD_RIGHT;
-                else if (event.getAxisValue(MotionEvent.AXIS_HAT_Y) < -0.5f) code = KeyEvent.KEYCODE_DPAD_UP;
-                else if (event.getAxisValue(MotionEvent.AXIS_HAT_Y) > 0.5f) code = KeyEvent.KEYCODE_DPAD_DOWN;
-                else if (event.getAxisValue(MotionEvent.AXIS_LTRIGGER) > 0.5f || event.getAxisValue(MotionEvent.AXIS_BRAKE) > 0.5f)
-                    code = KeyEvent.KEYCODE_BUTTON_L2;
-                else if (event.getAxisValue(MotionEvent.AXIS_RTRIGGER) > 0.5f || event.getAxisValue(MotionEvent.AXIS_GAS) > 0.5f)
-                    code = KeyEvent.KEYCODE_BUTTON_R2;
-                if (code == 0) return false;
-                dlg.dismiss();
-                if (callback != null) callback.onCapture(code);
-                return true;
-            }
-        });
-        dlg.setContentView(frame);
-        dlg.show();
-        frame.playPopIn();
-        prompt.requestFocus();
+    static void showPickerDialog(final Context ctx, String title, String[] labels, final int current, final OnModalPick cb) {
+        showPickerDialog(ctx, title, labels, current, cb, labels.length);
     }
 
-    static void showPickerDialog(final Context ctx, String title, String[] labels, final int current, final OnModalPick cb) {
+    static void showPickerDialog(final Context ctx, String title, String[] labels, final int current, final OnModalPick cb, int customStart) {
         final Dialog dlg = new Dialog(ctx);
         dlg.requestWindowFeature(Window.FEATURE_NO_TITLE);
         styleDialogWindow(dlg);
@@ -1547,6 +1489,7 @@ final class P5Views {
         for (int i = 0; i < labels.length; i++) {
             final int idx = i;
             SlashButton btn = new SlashButton(ctx, labels[i], i == current, 42);
+            btn.preserveCase = i >= customStart;
             LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
                     LinearLayout.LayoutParams.MATCH_PARENT, P5Theme.dpx(ctx, 42));
             lp.bottomMargin = P5Theme.dpx(ctx, 6);
@@ -1590,7 +1533,7 @@ final class P5Views {
                     sc.smoothScrollTo(0, targetY);
                     return true;
                 }
-                if (isConfirmKey(keyCode)) {
+                if (isConfirmKey(ctx, event)) {
                     if (!buttons.isEmpty()) {
                         P5Feedback.confirm(ctx);
                         dlg.dismiss();
@@ -1598,7 +1541,7 @@ final class P5Views {
                     }
                     return true;
                 }
-                if (isBackKey(keyCode)) {
+                if (isBackKey(ctx, event)) {
                     P5Feedback.cancel(ctx);
                     dlg.dismiss();
                     return true;
@@ -1725,11 +1668,11 @@ final class P5Views {
                     P5Feedback.tick(ctx);
                     return true;
                 }
-                if (isConfirmKey(keyCode)) {
+                if (isConfirmKey(ctx, event)) {
                     actionBtns.get(focused[0]).performClick();
                     return true;
                 }
-                if (isBackKey(keyCode)) {
+                if (isBackKey(ctx, event)) {
                     P5Feedback.cancel(ctx);
                     dlg.dismiss();
                     return true;

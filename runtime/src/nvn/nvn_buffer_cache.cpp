@@ -281,11 +281,20 @@ void retire(const Entry& e) {
 
 // Copies no submit bound lately, retired (their memory comes back once those submits are done).
 void evict_stale() {
-    const uint64_t stale_limit = (g_used < budget() / 2) ? (kStaleSubmits * 3) : kStaleSubmits;
+    uint64_t stale_limit = (g_used < budget() / 2) ? (kStaleSubmits * 3) : kStaleSubmits;
+#if defined(__ANDROID__)
+    const bool trim = plat::take_scene_cache_trim();
+    if (trim) stale_limit = kStaleSubmits / 3;
+    const size_t before = g_retired.size();
+    uint64_t bytes = 0;
+#endif
     for (auto it = g_entries.begin(); it != g_entries.end();)
         if (it->second.seen + stale_limit < g_submits) {
             const uint8_t* key_p = it->first;
             clear_entry_front(key_p);
+#if defined(__ANDROID__)
+            if (trim) bytes += class_bytes(it->second.size_class);
+#endif
             retire(it->second);
             g_evict_epoch++;
             g_stats_cache.evicted++;
@@ -297,6 +306,10 @@ void evict_stale() {
         } else {
             ++it;
         }
+#if defined(__ANDROID__)
+    if (trim) log("nvn: scene trim retired %zu slots (%llu bytes), reusable after GPU completion",
+                  g_retired.size() - before, (unsigned long long)bytes);
+#endif
 }
 
 // A slot of class c: a freed one, else carved from the last block (a new block when it is full).
@@ -363,10 +376,6 @@ void cache_begin_submit() {
 
 bool cache_upload(const uint8_t* p, uint64_t size, uint64_t padded, uint64_t align, Upload& out) {
     if (!on() || !p || !size || padded > kMaxCopy || align > kAlign) return false;
-    // Never cache guest pages written by GPU compute shaders (skinning/morph outputs): when NX_EXP_NO_WB=1 skips
-    // write-back to guest RAM and written_reset() clears g_regions at present, guest RAM at `p` appears unchanged
-    // and would otherwise be promoted to a static BufferCache entry after kStableSeen submits.
-    if (may_overlap_ever_written_pages(p, size)) return false;
     // Small uniform/storage blocks are sub-allocated from volatile per-frame guest rings (intra-submit repeats are
     // already answered in O(1) by dedup_upload / g_front); bypass <= 4 KB blocks unless NX_CACHE_BLOCKS=1, while
     // allowing larger (> 4 KB) static blocks to cache unless their 64 KB guest page exhibits ring-buffer churn.
@@ -375,6 +384,11 @@ bool cache_upload(const uint8_t* p, uint64_t size, uint64_t padded, uint64_t ali
     // Tiny dynamic 2D/UI vertex and index buffers (e.g. Phone IM / HUD quads) are streamed from per-frame guest rings;
     // bypass BufferCache so they don't churn g_seen_slots or trigger mid-frame g_evict_epoch wipes of 3D mesh caches.
     if (!g_is_3d_scene_draw && (g_upload_kind == kUploadVertex || g_upload_kind == kUploadIndex) && size <= 512) return false;
+
+    // Never cache guest pages written by GPU compute shaders (skinning/morph outputs): when NX_EXP_NO_WB=1 skips
+    // write-back to guest RAM and written_reset() clears g_regions at present, guest RAM at `p` appears unchanged
+    // and would otherwise be promoted to a static BufferCache entry after kStableSeen submits.
+    if (may_overlap_ever_written_pages(p, size)) return false;
 
     const uint32_t u_idx = unstable_slot_index(p);
     if (g_unstable_front[u_idx].p == p) {

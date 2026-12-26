@@ -230,16 +230,22 @@ const std::vector<TouchButton>& buttons() {
 }  // namespace
 
 static std::atomic<int> input_style{-1};
+static int pad_style(const char* value, int fallback) {
+    if (value) {
+        if (!std::strcmp(value, "switch")) return SwitchPad;
+        if (!std::strcmp(value, "xbox")) return XboxPad;
+        if (!std::strcmp(value, "ps4")) return PS4Pad;
+        if (!std::strcmp(value, "ps5")) return PS5Pad;
+        if (!std::strcmp(value, "keyboard")) return Keycaps;
+    }
+    return fallback;
+}
 int touch_prompt_style() {
-    static const int style = [] {
+    static const int style = []() -> int {
         const char* e = std::getenv("NX_P5R_PAD_STYLE");
         if (std::strcmp(game::kInfo.id, "p5r")) return SwitchPad;
         if (!e || !*e) return std::getenv("NX_TOUCH_LAYOUT") ? SwitchPad : XboxPad;
-        if (!std::strcmp(e, "xbox")) return XboxPad;
-        if (!std::strcmp(e, "ps4")) return PS4Pad;
-        if (!std::strcmp(e, "ps5")) return PS5Pad;
-        if (!std::strcmp(e, "keyboard")) return Keycaps;
-        return SwitchPad;
+        return pad_style(e, SwitchPad);
     }();
     return style;
 }
@@ -258,7 +264,9 @@ int prompt_input_style() {
         const char* id = std::getenv("NX_DECK_ID");
         return !std::strcmp(game::kInfo.id, "p5r") && id && !std::strncmp(id, "user_", 5);
     }();
-    return resolve_prompt(style, touch_prompt_style(), custom);
+    static const int fixed = !std::strcmp(game::kInfo.id, "p5r")
+        ? pad_style(std::getenv("NX_P5R_PROMPT_STYLE"), -1) : -1;
+    return resolve_prompt(style, touch_prompt_style(), custom, fixed);
 }
 void set_prompt_input_style(int style) {
     if (style >= 0 && style < PromptCount && !std::strcmp(game::kInfo.id, "p5r"))
@@ -267,25 +275,18 @@ void set_prompt_input_style(int style) {
 
 // NX_TOUCH_SHOW=0 (launcher: On-screen buttons off): nothing is drawn and touches are ignored.
 bool touch_enabled() {
-    static const bool on = [] {
-        const char* e = std::getenv("NX_TOUCH_SHOW");
-        return !(e && e[0] == '0');
-    }();
-    return on;
+    const char* e = std::getenv("NX_TOUCH_SHOW");
+    return !(e && e[0] == '0');
 }
 
-// NX_TOUCH_HIDE=1: on-screen controls are invisible (not drawn), but touch inputs continue to register.
+// The pause menu can change these while the game is running.
 bool touch_hidden() {
-    static const bool h = [] {
-        const char* e_hide = std::getenv("NX_TOUCH_HIDE");
-        if (e_hide && e_hide[0] == '1') return true;
-        const char* e_show = std::getenv("NX_TOUCH_SHOW");
-        if (e_show && (e_show[0] == '2' || std::strcmp(e_show, "hide") == 0 || std::strcmp(e_show, "hidden") == 0)) return true;
-        const char* e_op = std::getenv("NX_TOUCH_OPACITY");
-        if (e_op && std::strcmp(e_op, "0") == 0) return true;
-        return false;
-    }();
-    return h;
+    const char* hide = std::getenv("NX_TOUCH_HIDE");
+    if (hide && hide[0] == '1') return true;
+    const char* show = std::getenv("NX_TOUCH_SHOW");
+    if (show && (show[0] == '2' || std::strcmp(show, "hide") == 0 || std::strcmp(show, "hidden") == 0)) return true;
+    const char* opacity = std::getenv("NX_TOUCH_OPACITY");
+    return opacity && std::strcmp(opacity, "0") == 0;
 }
 
 // NX_TOUCH_MIRROR=1 (left-handed): the stick takes the right half of the screen instead of the left.
@@ -299,8 +300,7 @@ bool touch_mirrored() {
 
 // NX_TOUCH_OPACITY (10..100, default 85): the drawn buttons' brightness relative to the original look.
 float touch_opacity_scale() {
-    static const float s = float(std::clamp(env_int("NX_TOUCH_OPACITY", 85), 10, 100)) / 85.0f;
-    return s;
+    return float(std::clamp(env_int("NX_TOUCH_OPACITY", 85), 10, 100)) / 85.0f;
 }
 
 const TouchButton* touch_buttons(size_t& count) {

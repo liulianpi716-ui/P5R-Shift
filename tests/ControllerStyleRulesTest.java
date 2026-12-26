@@ -6,6 +6,11 @@ public final class ControllerStyleRulesTest {
         if (actual != expected) throw new AssertionError(name + ": " + actual);
     }
     public static void main(String[] args) {
+        assert ControllerStyleRules.deviceStyle(-1, 0x1234, 0, "Generic") == -1;
+        assert ControllerStyleRules.deviceStyle(-1, 0x057e, 0, "Pro Controller") == 0;
+        assert ControllerStyleRules.deviceStyle(3, 0x1234, 0, "Generic") == 3;
+        assert ControllerStyleRules.deviceStyle(-1, 0x054c, 0x0ce6, "DualSense") == 3;
+        assert ControllerStyleRules.deviceStyle(0, 0x045e, 0, "Xbox") == 0;
         check(1, 0x3537, 0x100e, "GameSir-Nova 2 Lite");
         check(0, 0x3537, 0x100f, "GameSir-Nova 2 Lite");
         check(0, 0x3537, 0x100e, "GameSir-Nova 2 Lite Consumer Control");

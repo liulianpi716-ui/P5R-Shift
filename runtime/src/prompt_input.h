@@ -3,7 +3,8 @@
 namespace nx::plat {
 // Same order as PadStyle.VALUES. Map a source to Npad only at the game boundary.
 enum PromptStyle { SwitchPad, XboxPad, PS4Pad, PS5Pad, Keycaps, PromptCount };
-constexpr int resolve_prompt(int active, int preset, bool custom) {
+constexpr int resolve_prompt(int active, int preset, bool custom, int fixed = -1) {
+    if (fixed >= 0 && fixed < PromptCount) return fixed;
     return active >= 0 ? active : (custom ? XboxPad : preset);
 }
 constexpr bool pad_profile(int style) { return style >= 0 && style < PromptCount; }

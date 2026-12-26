@@ -11,8 +11,8 @@ import android.os.Vibrator;
 import android.os.VibratorManager;
 
 /**
- * Tactile haptics (Vibrator API 29+) and synthesized Persona 5-style UI sound effects
- * (zero external audio assets, instant AudioTrack MODE_STATIC playback).
+ * Tactile haptics (Vibrator API 29+) and UI sound effects
+ * (instant AudioTrack MODE_STATIC playback).
  */
 final class P5Feedback {
     private static final int SAMPLE_RATE = 22050;
@@ -20,7 +20,8 @@ final class P5Feedback {
     private static final int SFX_TAB = 1;
     private static final int SFX_CONFIRM = 2;
     private static final int SFX_CANCEL = 3;
-    private static final int SFX_COUNT = 4;
+    private static final int SFX_DOWN = 4, SFX_UP = 5;
+    private static final int SFX_COUNT = 6;
 
     private static boolean initialized = false;
     private static boolean sfxEnabled = true;
@@ -41,6 +42,8 @@ final class P5Feedback {
             tracks[SFX_TAB] = buildStaticTrack(synthTab());
             tracks[SFX_CONFIRM] = buildStaticTrack(synthConfirm());
             tracks[SFX_CANCEL] = buildStaticTrack(synthCancel());
+            tracks[SFX_DOWN] = buildStaticTrack(menuClick(app, "down"));
+            tracks[SFX_UP] = buildStaticTrack(menuClick(app, "up"));
         } catch (Throwable ignored) {
         }
     }
@@ -72,6 +75,107 @@ final class P5Feedback {
             }
         }
         initialized = false;
+    }
+
+    // Keep the minimum press visible even if DOWN and UP arrive in one frame.
+    static final class Press implements android.view.View.OnTouchListener {
+        private final android.view.View view;
+        private boolean held;
+        private long started;
+        private final Runnable release = this::reset;
+
+        private final boolean mouse;
+
+        Press(android.view.View view) { this(view, false); }
+
+        Press(android.view.View view, boolean mouse) {
+            this.mouse = mouse;
+            if (mouse) init(view.getContext());
+            this.view = view;
+            view.setOnTouchListener(this);
+            view.setSoundEffectsEnabled(false);
+        }
+
+        void begin() {
+            view.removeCallbacks(release);
+            started = android.os.SystemClock.uptimeMillis();
+            held = true;
+            if (mouse) mouseDown(view.getContext());
+            view.setPressed(true);
+            scale(.92f, .83f, 50);
+        }
+
+        // Draw the press without shrinking the touch target under the finger.
+        private void scale(float from, float to, int ms) {
+            int center = android.view.animation.Animation.RELATIVE_TO_SELF;
+            android.view.animation.ScaleAnimation anim = new android.view.animation.ScaleAnimation(
+                    from, to, from, to, center, .5f, center, .5f);
+            anim.setDuration(ms);
+            anim.setFillAfter(to != 1f);
+            view.startAnimation(anim);
+        }
+
+        void end() {
+            if (mouse) mouseUp();
+            held = false;
+            view.postDelayed(release, Math.max(0L, 85 - (android.os.SystemClock.uptimeMillis() - started)));
+        }
+
+        void pulse() { begin(); end(); }
+
+        void reset() {
+            held = false;
+            view.setPressed(false);
+            scale(.83f, 1f, 95);
+        }
+
+        @Override public boolean onTouch(android.view.View v, android.view.MotionEvent e) {
+            int action = e.getActionMasked();
+            if (action == android.view.MotionEvent.ACTION_DOWN) begin();
+            else if (held && (action == android.view.MotionEvent.ACTION_CANCEL || e.getX() < 0 ||
+                    e.getX() >= v.getWidth() || e.getY() < 0 || e.getY() >= v.getHeight())) reset();
+            else if (held && action == android.view.MotionEvent.ACTION_UP) {
+                end();
+                v.performClick();
+            }
+            return true;
+        }
+    }
+
+    static void tintPress(android.widget.ImageButton button) {
+        button.setImageTintMode(android.graphics.PorterDuff.Mode.MULTIPLY);
+        button.setImageTintList(new android.content.res.ColorStateList(
+                new int[][]{{android.R.attr.state_pressed}, {android.R.attr.state_activated}, {}},
+                new int[]{0xffff1733, 0xffff1733, 0xffffffff}));
+    }
+
+    private static final android.os.Handler main = new android.os.Handler(android.os.Looper.getMainLooper());
+    private static final Runnable releaseClick = () -> playSfx(SFX_UP);
+    private static long downTime;
+
+    static void mouseDown(Context context) {
+        init(context);
+        main.removeCallbacks(releaseClick);
+        downTime = android.os.SystemClock.uptimeMillis();
+        playSfx(SFX_DOWN);
+    }
+
+    static void mouseUp() {
+        // Separate even a same-frame tap without delaying the action or cutting off the attack.
+        main.postAtTime(releaseClick, downTime + 45);
+    }
+
+    // CC0, aphom000, https://freesound.org/people/aphom000/sounds/687108/
+    // Separate press and release, signed little-endian PCM, 22050 Hz, mono.
+    private static short[] menuClick(Context context, String part) throws java.io.IOException {
+        try (java.io.DataInputStream in = new java.io.DataInputStream(
+                context.getAssets().open("controls/mouse-" + part + ".pcm"))) {
+            byte[] data = new byte[in.available()];
+            in.readFully(data);
+            short[] samples = new short[data.length / 2];
+            java.nio.ByteBuffer.wrap(data).order(java.nio.ByteOrder.LITTLE_ENDIAN).asShortBuffer().get(samples);
+            return samples;
+        }
     }
 
     static void tick(Context ctx) {

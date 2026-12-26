@@ -64,9 +64,11 @@ void sampler_refresh_config() {
 
 VkSampler sampler_for(const SamplerInfo& s, bool shadow, bool biased) {
     if (g_sampler_cfg_gen.load(std::memory_order_acquire) == 0) sampler_refresh_config();
-    const uint32_t cfg_gen = g_sampler_cfg_gen.load(std::memory_order_relaxed);
-    // Asked per texture binding of every draw: the key is the state's bytes, flags, and config generation.
-    using Key = ByteKey<sizeof(SamplerInfo) + 6>;
+    // Reuse existing Vulkan samplers when the player switches back to a preset.
+    const float lod_bias_add = g_lod_bias_add.load(std::memory_order_relaxed);
+    const float aniso_cap = g_aniso_cap.load(std::memory_order_relaxed);
+    // Asked per texture binding of every draw: the key is the state's bytes, flags, and effective settings.
+    using Key = ByteKey<sizeof(SamplerInfo) + 10>;
     static std::unordered_map<Key, VkSampler, ByteKeyHash> cache;
     static thread_local Key s_last_key{};
     static thread_local VkSampler s_last_sampler = VK_NULL_HANDLE;
@@ -75,7 +77,8 @@ VkSampler sampler_for(const SamplerInfo& s, bool shadow, bool biased) {
     std::memcpy(key.b, &s, sizeof s);
     key.b[sizeof s] = shadow ? '1' : '0';
     key.b[sizeof s + 1] = biased ? '1' : '0';
-    std::memcpy(key.b + sizeof s + 2, &cfg_gen, 4);
+    std::memcpy(key.b + sizeof s + 2, &lod_bias_add, 4);
+    std::memcpy(key.b + sizeof s + 6, &aniso_cap, 4);
 
     if (s_last_sampler && std::memcmp(s_last_key.b, key.b, sizeof(key.b)) == 0)
         return s_last_sampler;
@@ -99,14 +102,12 @@ VkSampler sampler_for(const SamplerInfo& s, bool shadow, bool biased) {
     // Graphics quality (the P5R launcher's preset): NX_LOD_BIAS=<f> is added to the bias of mipmapped samplers (a
     // smaller mip: less texture bandwidth, softer surfaces) of the 3D draws only (`biased`: the draw tests depth): the
     // 2D ones (menus, HUD) keep their sharpness.
-    const float lod_bias_add = g_lod_bias_add.load(std::memory_order_relaxed);
     ci.mipLodBias = s.lod_bias + (m >= 2 && biased ? lod_bias_add : 0.0f);
     // Games pass lod_min -1000 ("no limit"); Metal wants lodMinClamp >= 0, and a negative one made the glyph
     // sampler return 0 (all text invisible).
     ci.minLod = m <= 1 ? 0.0f : std::max(0.0f, s.lod_min);
     ci.maxLod = m <= 1 ? 0.25f : std::max(ci.minLod, s.lod_max);  // no mipmapping: level 0 only
     // NX_MAX_ANISO=<n>: anisotropic filtering at most n taps (1: off). Refreshed on relaunch via sampler_refresh_config().
-    const float aniso_cap = g_aniso_cap.load(std::memory_order_relaxed);
     ci.maxAnisotropy = std::min(s.max_anisotropy, aniso_cap);
     ci.anisotropyEnable = ci.maxAnisotropy > 1.0f;
     ci.compareEnable = shadow;

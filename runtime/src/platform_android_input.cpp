@@ -46,6 +46,10 @@
 #include "platform_android.h"
 #include "prompt_input.h"
 #include "keyboard_input.h"
+#include "mouse_input.h"
+#ifdef NX_P5R
+#include "nvn/nvn_mouse_cursor_icon.h"
+#endif
 #include "touch_layout.h"
 #include <unordered_map>
 
@@ -101,6 +105,15 @@ void keyboard_touch(int32_t id, const TouchButton* control) {
     }
 }
 #endif
+MouseInput g_mouse;
+std::atomic<bool> g_mouse_active{false};
+bool g_capture = false;
+void stop_mouse() {
+    if (!g_mouse_active.exchange(false)) return;
+    g_mouse = {};
+    if (g_capture) request_mouse_capture(false);
+    g_capture = false;
+}
 bool g_gamepad = false;
 int32_t g_prompt_device = -1;
 bool gamepad_swap_abxy();
@@ -108,6 +121,7 @@ bool gamepad_swap_abxy();
 void activate_device(int32_t id, int profile) {
     if (!pad_profile(profile)) return;
     auto& state = g_devices[id];
+    stop_mouse();
     state.profile = profile;
     state.last_input = monotonic_ns();
     g_gamepad = true;
@@ -124,6 +138,7 @@ int controller_profile(int32_t id) {
     return style;
 }
 void activate_touch(int profile) {
+    stop_mouse();
     g_gamepad = false;
     g_prompt_device = -1;
     set_prompt_input_style(profile);
@@ -140,10 +155,6 @@ std::atomic<bool> g_touch_mouse_ui_open{false};
 std::atomic<bool> g_touch_mouse_cursor_allowed{false};
 std::atomic<uint32_t> g_touch_mouse_clicks_pending{0};
 int32_t g_touch_mouse_finger = -1;
-int32_t g_touch_mouse_mouse_device = -1;
-bool g_touch_mouse_mouse_left_down = false;
-bool g_touch_mouse_mouse_dragged = false;
-float g_touch_mouse_mouse_down_x = 0.0f, g_touch_mouse_mouse_down_y = 0.0f;
 int32_t g_touch_mouse_last_x = 0, g_touch_mouse_last_y = 0;
 bool g_touch_mouse_has_baseline = false;
 float g_touch_mouse_down_x = 0.0f, g_touch_mouse_down_y = 0.0f;
@@ -234,7 +245,7 @@ struct GamepadMap {
 const GamepadMap& gamepad_map() {
     static std::string previous;
     static GamepadMap map;
-    const char* value = std::getenv("NX_GAMEPAD_MAP");
+    const char* value = !std::strcmp(game::kInfo.id, "p5r") ? nullptr : std::getenv("NX_GAMEPAD_MAP");
     const std::string current = value ? value : "";
     if (current == previous) return map;
     previous = current;
@@ -343,7 +354,7 @@ void set_touch_mouse_position(float x, float y) {
                     n, double(x), double(y), nx, ny, double(g_w), double(g_h));
 }
 
-// ★ MEASURED, NOT GUESSED (2026-12-09, Snapdragon, NX_STICK_PROBE_ANGLE): a full right tilt turned the live camera
+// ★ MEASURED, NOT GUESSED (2026-12-09, NX_STICK_PROBE_ANGLE): a full right tilt turned the live camera
 // 30.0 degrees every 166.7 ms -- 180 deg/s. That is what "a full tilt" is worth to this game, so asking for X
 // degrees in a frame means asking for a tilt of X / (kDirectDegPerSec * dt). If the game's camera speed option or a
 // particular camera changes that rate, this constant is the one to re-measure.
@@ -488,6 +499,12 @@ uint64_t touch_button(float x, float y) {
 int32_t on_input(android_app*, AInputEvent* e) {
     if (AInputEvent_getType(e) == AINPUT_EVENT_TYPE_KEY && AKeyEvent_getKeyCode(e) == AKEYCODE_BACK) {
         const int32_t source = AInputEvent_getSource(e);
+#ifdef NX_P5R
+        // When the gear is hidden, system Back must still reach GameActivity.
+        if ((source & AINPUT_SOURCE_GAMEPAD) != AINPUT_SOURCE_GAMEPAD &&
+            (source & AINPUT_SOURCE_JOYSTICK) != AINPUT_SOURCE_JOYSTICK &&
+            (!touch_enabled() || touch_hidden())) return 0;
+#endif
         const char* scene = std::getenv("P5R_SCENE_TEST");
         const char* bookmark_dir = std::getenv("P5R_BOOKMARK_DIR");
         if (bookmark_dir && bookmark_dir[0] && scene &&
@@ -573,66 +590,60 @@ int32_t on_input(android_app*, AInputEvent* e) {
         return 1;
     }
     if (type != AINPUT_EVENT_TYPE_MOTION) return 0;
-    if (touch_mouse_mode() && (src & AINPUT_SOURCE_MOUSE) == AINPUT_SOURCE_MOUSE) {
-        if (ANativeWindow* w = android_window()) {
-            g_w = float(ANativeWindow_getWidth(w));
-            g_h = float(ANativeWindow_getHeight(w));
-        }
-        const uint32_t window_width = uint32_t(std::clamp(g_w, 1.0f, 65535.0f));
-        const uint32_t window_height = uint32_t(std::clamp(g_h, 1.0f, 65535.0f));
-        g_touch_mouse_window_size.store((window_width << 16) | window_height, std::memory_order_relaxed);
-        const int32_t action = AMotionEvent_getAction(e);
-        const int32_t kind = action & AMOTION_EVENT_ACTION_MASK;
-        const int32_t device = AInputEvent_getDeviceId(e);
-        if (kind == AMOTION_EVENT_ACTION_DOWN) {
-            if (g_touch_mouse_mouse_left_down && device == g_touch_mouse_mouse_device) {
-                g_touch_mouse_mouse_left_down = false;
-                g_touch_mouse_mouse_device = -1;
-            }
-            const int32_t buttons = AMotionEvent_getButtonState(e);
-            if ((buttons == 0 || buttons == AMOTION_EVENT_BUTTON_PRIMARY) &&
-                !g_touch_mouse_mouse_left_down) {
-                g_touch_mouse_mouse_device = device;
-                g_touch_mouse_mouse_left_down = true;
-                g_touch_mouse_mouse_dragged = false;
-                g_touch_mouse_mouse_down_x = AMotionEvent_getX(e, 0);
-                g_touch_mouse_mouse_down_y = AMotionEvent_getY(e, 0);
-                set_touch_mouse_position(g_touch_mouse_mouse_down_x, g_touch_mouse_mouse_down_y);
-                return 1;
-            }
-            return 0;
-        }
-        if (kind == AMOTION_EVENT_ACTION_MOVE && g_touch_mouse_mouse_left_down &&
-            device == g_touch_mouse_mouse_device) {
-            const float x = AMotionEvent_getX(e, 0), y = AMotionEvent_getY(e, 0);
-            if (std::hypot(x - g_touch_mouse_mouse_down_x, y - g_touch_mouse_mouse_down_y) > 16.0f)
-                g_touch_mouse_mouse_dragged = true;
-            set_touch_mouse_position(x, y);
+    const bool relative = (src & AINPUT_SOURCE_MOUSE_RELATIVE) == AINPUT_SOURCE_MOUSE_RELATIVE;
+    if ((relative || (src & AINPUT_SOURCE_MOUSE) == AINPUT_SOURCE_MOUSE) &&
+        !std::strcmp(game::kInfo.id, "p5r")) {
+        const int kind = AMotionEvent_getAction(e) & AMOTION_EVENT_ACTION_MASK;
+        if (kind == AMOTION_EVENT_ACTION_CANCEL) {
+            stop_mouse();
             return 1;
         }
-        if (kind == AMOTION_EVENT_ACTION_UP && g_touch_mouse_mouse_left_down &&
-            device == g_touch_mouse_mouse_device) {
-            const float x = AMotionEvent_getX(e, 0), y = AMotionEvent_getY(e, 0);
-            if (std::hypot(x - g_touch_mouse_mouse_down_x, y - g_touch_mouse_mouse_down_y) > 16.0f)
-                g_touch_mouse_mouse_dragged = true;
-            set_touch_mouse_position(x, y);
-            if (!g_touch_mouse_mouse_dragged) {
-                g_touch_mouse_clicks_pending.fetch_add(1, std::memory_order_relaxed);
-                log("touch mouse click queued from mouse ns=%llu", (unsigned long long)monotonic_ns());
+        const bool motion = kind == AMOTION_EVENT_ACTION_MOVE || kind == AMOTION_EVENT_ACTION_HOVER_MOVE;
+        if (!motion && kind != AMOTION_EVENT_ACTION_DOWN && kind != AMOTION_EVENT_ACTION_UP &&
+            kind != AMOTION_EVENT_ACTION_BUTTON_PRESS && kind != AMOTION_EVENT_ACTION_BUTTON_RELEASE &&
+            kind != AMOTION_EVENT_ACTION_SCROLL) return 0;
+        if (relative && !g_capture) return 1; // queued before release
+        const int device = AInputEvent_getDeviceId(e);
+        if (device != g_mouse.device) {
+            stop_mouse();
+            g_mouse.device = device;
+        }
+        if (!g_mouse_active.exchange(true)) {
+            g_touch_mouse_delta_x.store(0);
+            g_touch_mouse_delta_y.store(0);
+            g_touch_mouse_has_baseline = false;
+        }
+        g_prompt_device = device;
+        set_prompt_input_style(Keycaps);
+        unsigned bits = AMotionEvent_getButtonState(e) & 3;
+        if (!bits && kind == AMOTION_EVENT_ACTION_DOWN) bits = 1; // Android mouse tap
+        if (kind == AMOTION_EVENT_ACTION_UP) bits = 0;
+        g_mouse.buttons(bits, g_touch_mouse_ui_open.load());
+        if (kind == AMOTION_EVENT_ACTION_SCROLL)
+            g_mouse.scroll += AMotionEvent_getAxisValue(e, AMOTION_EVENT_AXIS_VSCROLL, 0);
+        if (relative) {
+            if (motion) {
+                for (size_t i = 0; i < AMotionEvent_getHistorySize(e); ++i)
+                    g_mouse.move(AMotionEvent_getHistoricalX(e, 0, i), AMotionEvent_getHistoricalY(e, 0, i));
+                g_mouse.move(AMotionEvent_getX(e, 0), AMotionEvent_getY(e, 0));
             }
-            g_touch_mouse_mouse_left_down = false;
-            g_touch_mouse_mouse_device = -1;
-            g_touch_mouse_mouse_dragged = false;
-            return 1;
+        } else {
+            if (ANativeWindow* w = android_window()) {
+                g_w = float(ANativeWindow_getWidth(w));
+                g_h = float(ANativeWindow_getHeight(w));
+            }
+            const auto width = uint32_t(std::clamp(g_w, 1.0f, 65535.0f));
+            const auto height = uint32_t(std::clamp(g_h, 1.0f, 65535.0f));
+            g_touch_mouse_window_size.store((width << 16) | height);
+            const auto x = uint32_t(std::clamp(AMotionEvent_getX(e, 0) / width, 0.0f, 1.0f) * 65535);
+            const auto y = uint32_t(std::clamp(AMotionEvent_getY(e, 0) / height, 0.0f, 1.0f) * 65535);
+            g_touch_mouse_position.store((x << 16) | y);
+            if (motion && !g_touch_mouse_cursor_allowed.load())
+                g_mouse.move(AMotionEvent_getAxisValue(e, AMOTION_EVENT_AXIS_RELATIVE_X, 0),
+                             AMotionEvent_getAxisValue(e, AMOTION_EVENT_AXIS_RELATIVE_Y, 0));
         }
-        if (kind == AMOTION_EVENT_ACTION_CANCEL && g_touch_mouse_mouse_left_down &&
-            device == g_touch_mouse_mouse_device) {
-            g_touch_mouse_mouse_left_down = false;
-            g_touch_mouse_mouse_device = -1;
-            g_touch_mouse_mouse_dragged = false;
-            return 1;
-        }
-        return 0;
+        // ViewRootImpl resolves PointerIcon after the native input queue.
+        return !relative && kind == AMOTION_EVENT_ACTION_HOVER_MOVE ? 0 : 1;
     }
     if (touch_mouse_mode()) {
         static std::atomic<uint32_t> any_motion_lines{0};
@@ -723,10 +734,16 @@ int32_t on_input(android_app*, AInputEvent* e) {
     if ((src & AINPUT_SOURCE_TOUCHSCREEN) != AINPUT_SOURCE_TOUCHSCREEN) return 0;
     int32_t action = AMotionEvent_getAction(e);
     int32_t kind = action & AMOTION_EVENT_ACTION_MASK;
+    if (kind == AMOTION_EVENT_ACTION_DOWN && g_mouse_active.load()) activate_touch(touch_prompt_style());
     // 3-finger tap (outside the P5R controls) (only when Debug logging / NX_ENABLE_LOG=1 is enabled):
     // arms a 1-frame draw trace (trace_draws) + frame dump (dump_frames) with a 2-second debounce.
     if (kind == AMOTION_EVENT_ACTION_POINTER_DOWN && AMotionEvent_getPointerCount(e) == 3) {
         static const bool log_on = [] {
+#ifdef NX_P5R
+            // Android uses a three-finger swipe for screenshots.
+            const char* gesture = std::getenv("NX_P5R_TRACE_GESTURE");
+            if (!gesture || std::strcmp(gesture, "1") != 0) return false;
+#endif
             const char* en = std::getenv("NX_ENABLE_LOG");
             return !en || (en[0] != '0' && std::strcmp(en, "false") != 0);
         }();
@@ -744,7 +761,9 @@ int32_t on_input(android_app*, AInputEvent* e) {
             s_last_hotkey_ns = now_hk;
             nx::nvn::debug_request_capture();
             nx::log("debug hotkey (3-finger tap): armed trace_draws + dump_hud + dump_frames");
+#ifndef NX_P5R
             show_toast("Debug trace captured");
+#endif
         }
 #ifndef NX_P5R
         return 1;
@@ -1059,6 +1078,12 @@ uint64_t take_keyboard_sample(uint64_t& edges, uint64_t* extra, uint64_t* taps) 
     for (const auto& t : g_touches)
         if (t.control && t.control->key_slot<0 && t.control->usage>0 && t.control->usage<256)
             extra[t.control->usage/64] |= 1ull << (t.control->usage%64);
+    if (g_mouse.cancel) {
+        const uint64_t escape = 1ull << keyboard_slot(AKEYCODE_ESCAPE);
+        edges |= escape;
+        result |= escape;
+        g_mouse.cancel = false;
+    }
     for (auto& [id, state] : g_devices) result |= state.keyboard.sample();
     for (auto it = g_touch_keys.begin(); it != g_touch_keys.end();) {
         edges |= it->second.pending;
@@ -1392,17 +1417,29 @@ void read_pad(PadState& p) {
 
 // The drawn layout's buttons (brighter while pressed) and the stick under the thumb; nothing while a controller is
 // in use or for games without a drawn layout.
+void report_overlay_alpha(int percent);
+#ifdef NX_P5R
+static std::atomic<bool> copying_deck_background{false};
+#endif
+
 size_t touch_overlay(OverlayShape* out, size_t max) {
+#ifdef NX_P5R
+    if (copying_deck_background.load(std::memory_order_relaxed)) return 0;
+#endif
     size_t n = 0, k = 0;
     const TouchButton* b = touch_buttons(n);
-    if (!n) return 0;
+    if (!n) { report_overlay_alpha(0); return 0; }
     std::lock_guard lk(g_in);
     // Keep the virtual device available during physical input. A player may
     // be holding a touch button while operating a separate controller.
-    if ((g_gamepad && std::strcmp(game::kInfo.id, "p5r")) || !touch_enabled() || touch_hidden()) return 0;
+    if ((g_gamepad && std::strcmp(game::kInfo.id, "p5r")) || !touch_enabled() || touch_hidden()) {
+        report_overlay_alpha(0);
+        return 0;
+    }
     // Dimmed to a third while nobody touches the screen (cutscenes, videos), back at once on the next touch.
     const bool idle = g_touches.empty() && monotonic_ns() - g_last_touch_ns > kTouchIdleNs;
     const float shade = touch_opacity_scale() * (idle ? 0.35f : 1.0f);
+    report_overlay_alpha(std::min(100, int(shade * 85 + 0.5f)));
     const Touch* stick = nullptr;
     const Touch* camera = nullptr;
     bool held[128]{};
@@ -1522,6 +1559,14 @@ void set_touch_mouse_ui_open(bool open) {
 
 void set_touch_mouse_cursor_allowed(bool allowed) {
     g_touch_mouse_cursor_allowed.store(allowed, std::memory_order_relaxed);
+    if (!g_mouse_active.load()) return;
+    std::lock_guard lk(g_in);
+    const bool capture = !allowed && g_mouse_active.load();
+    if (capture != g_capture) {
+        g_capture = capture;
+        g_mouse.dx = g_mouse.dy = 0;
+        request_mouse_capture(capture);
+    }
 }
 
 bool take_touch_mouse_click() {
@@ -1531,7 +1576,35 @@ bool take_touch_mouse_click() {
     return pending != 0;
 }
 
+void reset_mouse() {
+    std::lock_guard lk(g_in);
+    stop_mouse();
+#ifdef NX_P5R
+    // Android may take focus without delivering the final pointer up.
+    g_touches.clear();
+    g_latched.clear();
+    g_touch_keys.clear();
+    g_touch_mouse_finger = -1;
+    g_touch_mouse_has_baseline = false;
+    g_touch_mouse_contact_active.store(false);
+    g_touch_mouse_clicks_pending.store(0);
+    g_touch_mouse_delta_x.store(0);
+    g_touch_mouse_delta_y.store(0);
+#endif
+}
+
+bool physical_mouse_active() { return g_mouse_active.load(); }
+
+MouseButtons take_mouse_buttons() {
+    std::lock_guard lk(g_in);
+    return {uint8_t(g_mouse.sample()), int16_t(MouseInput::take(g_mouse.scroll))};
+}
+
 TouchMouseDelta take_touch_mouse_delta() {
+    if (g_mouse_active.load()) {
+        std::lock_guard lk(g_in);
+        return {MouseInput::take(g_mouse.dx), MouseInput::take(g_mouse.dy), 0, 0, true};
+    }
     const uint32_t size = g_touch_mouse_window_size.load(std::memory_order_relaxed);
     return {g_touch_mouse_delta_x.exchange(0, std::memory_order_relaxed),
             g_touch_mouse_delta_y.exchange(0, std::memory_order_relaxed),
@@ -1540,6 +1613,7 @@ TouchMouseDelta take_touch_mouse_delta() {
 
 void controller_removed(int32_t id) {
     std::lock_guard lk(g_in);
+    if (g_mouse.device == id) stop_mouse();
     g_devices.erase(id);
 #ifdef NX_P5R
     if (g_prompt_device == id) g_prompt_device = -1;
@@ -1564,3 +1638,22 @@ extern "C" JNIEXPORT void JNICALL
 Java_io_github_p5rrecomp_GameActivity_nativeControllerRemoved(JNIEnv*, jclass, jint id) {
     nx::plat::controller_removed(id);
 }
+
+#ifdef NX_P5R
+extern "C" JNIEXPORT void JNICALL
+Java_io_github_p5rrecomp_GameActivity_hideDeckForCopy(JNIEnv*, jclass, jboolean hide) {
+    nx::plat::copying_deck_background.store(hide, std::memory_order_relaxed);
+}
+
+extern "C" JNIEXPORT jintArray JNICALL
+Java_io_github_p5rrecomp_GameActivity_mouseCursorPixels(JNIEnv* env, jclass) {
+    jint pixels[32 * 50];
+    for (size_t i = 0; i < 32 * 50; ++i) {
+        const uint32_t p = nx::nvn::kMouseCursorRgba[i];
+        pixels[i] = jint((p & 0xff00ff00u) | ((p & 255u) << 16) | ((p >> 16) & 255u));
+    }
+    auto result = env->NewIntArray(32 * 50);
+    if (result) env->SetIntArrayRegion(result, 0, 32 * 50, pixels);
+    return result;
+}
+#endif

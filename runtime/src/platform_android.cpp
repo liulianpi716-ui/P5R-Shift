@@ -57,6 +57,9 @@
 
 namespace nx::nvn {
 void pipeline_cache_save();
+#ifdef NX_P5R
+namespace replay { extern std::atomic<bool> refresh_lod; }
+#endif
 }
 
 #ifndef MAP_FIXED_NOREPLACE
@@ -929,7 +932,11 @@ void request_frame_rate(ANativeWindow* w) {
     static const auto set_always = reinterpret_cast<SetFrameRateStrategy>(
         lib ? dlsym(lib, "ANativeWindow_setFrameRateWithChangeStrategy") : nullptr);
     const char* e = getenv("NX_WINDOW_HZ");
-    const float hz = e ? float(std::atof(e)) : 60.0f;
+    float hz = e ? float(std::atof(e)) : 60.0f;
+#ifdef NX_P5R
+    const char* cap = getenv("NX_FPS_CAP");
+    if (!e && cap && (std::atoi(cap) == 90 || std::atoi(cap) == 120)) hz = float(std::atoi(cap));
+#endif
     if (!w || hz <= 0) return;
     if (!set && !set_always) return nx::log("android: no ANativeWindow_setFrameRate (Android 10 or older): the panel's own rate");
     int32_t r = set_always ? set_always(w, hz, 1 /* COMPATIBILITY_FIXED_SOURCE */, 1 /* CHANGE_FRAME_RATE_ALWAYS */)
@@ -973,6 +980,7 @@ void on_cmd(android_app* app, int32_t cmd) {
             request_immersive();  // bars shown by a swipe hide again
             break;
         case APP_CMD_LOST_FOCUS:
+            nx::plat::reset_mouse();
             break;
         case APP_CMD_PAUSE:  // home, app switcher, screen off: the game holds (no window), so does its sound
             audio_pause(true);
@@ -983,6 +991,9 @@ void on_cmd(android_app* app, int32_t cmd) {
             nx::nvn::pipeline_cache_save();
             break;
         case APP_CMD_RESUME:
+#ifdef NX_P5R
+            if (app->window) request_frame_rate(app->window);
+#endif
             audio_pause(false);
             break;
     }
@@ -1068,13 +1079,32 @@ void show_toast_ui(JNIEnv* env, jobject activity, const std::string& msg) {
 int on_ui_request(int fd, int, void*) {
     bool do_immersive = false;
     bool do_toast = false;
+    int capture = -1, overlay = -1;
     char buf[16];
     ssize_t n;
     while ((n = read(fd, buf, sizeof buf)) > 0) {
         for (ssize_t i = 0; i < n; i++) {
-            if (buf[i] == 1) do_immersive = true;
+            if (buf[i] >= 5 && buf[i] <= 105) overlay = buf[i] - 5;
+            else if (buf[i] == 1) do_immersive = true;
             else if (buf[i] == 2) do_toast = true;
+            else if (buf[i] == 3 || buf[i] == 4) capture = buf[i] == 3;
         }
+    }
+    if (g_activity && overlay >= 0) {
+        auto* env = g_activity->env;
+        auto cls = env->GetObjectClass(g_activity->clazz);
+        auto method = env->GetMethodID(cls, "setTouchOverlayAlpha", "(I)V");
+        if (method) env->CallVoidMethod(g_activity->clazz, method, jint(overlay));
+        if (env->ExceptionCheck()) env->ExceptionClear();
+        env->DeleteLocalRef(cls);
+    }
+    if (g_activity && capture >= 0) {
+        auto* env = g_activity->env;
+        auto cls = env->GetObjectClass(g_activity->clazz);
+        auto method = env->GetMethodID(cls, "captureMouse", "(Z)V");
+        if (method) env->CallVoidMethod(g_activity->clazz, method, jboolean(capture));
+        if (env->ExceptionCheck()) env->ExceptionClear();
+        env->DeleteLocalRef(cls);
     }
     if (g_activity && do_immersive) hide_system_bars(g_activity->env, g_activity->clazz);
     if (g_activity && do_toast) {
@@ -1096,6 +1126,18 @@ void request_immersive() {
 }  // namespace
 
 namespace nx::plat {
+void report_overlay_alpha(int percent) {
+    static int previous = -1;
+    if (percent == previous || g_ui_pipe[1] < 0) return;
+    char c = char(5 + percent);
+    if (write(g_ui_pipe[1], &c, 1) == 1) previous = percent;
+}
+
+void request_mouse_capture(bool capture) {
+    char c = capture ? 3 : 4;
+    if (g_ui_pipe[1] >= 0) (void)write(g_ui_pipe[1], &c, 1);
+}
+
 void show_toast(const char* msg) {
     if (!msg || !msg[0] || g_ui_pipe[1] < 0) return;
     {
@@ -1123,6 +1165,12 @@ Java_io_github_p5rrecomp_PauseActivity_updateRuntimeOption(JNIEnv* env, jclass, 
         return;
     }
     if (std::strncmp(key_chars, "NX_", 3) == 0) setenv(key_chars, value_chars, 1);
+#ifdef NX_P5R
+    if (std::strcmp(key_chars, "NX_LOD_BIAS") == 0)
+        nx::nvn::replay::refresh_lod.store(true, std::memory_order_release);
+    if (std::strcmp(key_chars, "NX_LOD_BIAS") == 0 || std::strcmp(key_chars, "NX_FPS_CAP") == 0)
+        nx::log("android: runtime %s=%s", key_chars, value_chars);
+#endif
     env->ReleaseStringUTFChars(key, key_chars);
     env->ReleaseStringUTFChars(value, value_chars);
 }

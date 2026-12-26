@@ -159,6 +159,61 @@ namespace {
 
 // ---- memory pools -----------------------------------------------------------------------------------------------
 
+#ifdef NX_P5R
+// Diagnostic snapshots cover only live NVN texture/buffer ranges. Aliases must
+// count once. Uncovered space can include other allocations and allocator metadata.
+struct PoolSample {
+    uint64_t size = 0, peak = 0;
+    std::unordered_map<uint64_t, std::pair<uint64_t, uint64_t>> ranges;
+};
+static std::mutex pool_sample_lock;
+static std::unordered_map<uint64_t, PoolSample> pool_samples;
+
+static bool sample_pools() {
+    static const bool enabled = [] {
+        const char* flag = std::getenv("NX_P5R_POOL_TRACE");
+        return flag && !std::strcmp(flag, "1");
+    }();
+    return enabled;
+}
+
+static void note_range(uint64_t guest, uint64_t pool = 0, uint64_t offset = 0, uint64_t size = 0) {
+    if (!sample_pools()) return;
+    std::lock_guard guard(pool_sample_lock);
+    for (auto& [handle, p] : pool_samples) {
+        if (handle == pool && size && offset < p.size && size <= p.size - offset)
+            p.ranges[guest] = {offset, offset + size};
+        else p.ranges.erase(guest);
+    }
+}
+
+}  // namespace
+
+void sample_p5r_memory(uint64_t frame) {
+    if (!sample_pools() || frame % 120) return;
+    std::unique_lock guard(pool_sample_lock, std::try_to_lock);
+    if (!guard) return;
+    for (auto& [handle, p] : pool_samples) {
+        std::vector<std::pair<uint64_t, uint64_t>> spans;
+        spans.reserve(p.ranges.size());
+        for (const auto& item : p.ranges) spans.push_back(item.second);
+        std::sort(spans.begin(), spans.end());
+        uint64_t end = 0, used = 0, gap = 0;
+        for (const auto& [lo, hi] : spans) {
+            if (lo > end) gap = std::max(gap, lo - end);
+            if (hi > end) used += hi - std::max(lo, end);
+            end = std::max(end, hi);
+        }
+        gap = std::max(gap, p.size - end);
+        p.peak = std::max(p.peak, used);
+        log("p5r pool sample: frame=%llu handle=%llx capacity_KiB=%llu covered_KiB=%llu peak_KiB=%llu largest_uncovered_KiB=%llu",
+            (unsigned long long)frame, (unsigned long long)handle, (unsigned long long)(p.size >> 10),
+            (unsigned long long)(used >> 10), (unsigned long long)(p.peak >> 10), (unsigned long long)(gap >> 10));
+    }
+}
+namespace {
+#endif
+
 // NVNboolean nvnMemoryPoolInitialize(NVNmemoryPool*, const NVNmemoryPoolBuilder*)
 void MemoryPoolInitialize(CPU& c) {
     uint64_t guest = c.x[0], builder = c.x[1];
@@ -168,6 +223,16 @@ void MemoryPoolInitialize(CPU& c) {
     p.flags = uint32_t(driver(c, "nvnMemoryPoolBuilderGetFlags", {builder}));
     p.gpu = gpu_alloc(p.size);
     pool_register(&p);
+#ifdef NX_P5R
+    if (sample_pools() && p.size >= (64ull << 20)) {
+        std::lock_guard guard(pool_sample_lock);
+        pool_samples[guest] = PoolSample{};
+        pool_samples[guest].size = p.size;
+    }
+    if (p.size >= (64ull << 20))
+        log("p5r memory: NVN pool base=%llx bytes=%llu flags=%x",
+            (unsigned long long)p.memory, (unsigned long long)p.size, p.flags);
+#endif
     if (g_trace)
         log("nvn: pool %llx: memory %llx size %llx flags %x gpu %llx", (unsigned long long)guest,
             (unsigned long long)p.memory, (unsigned long long)p.size, p.flags, (unsigned long long)p.gpu);
@@ -175,6 +240,12 @@ void MemoryPoolInitialize(CPU& c) {
 }
 
 void MemoryPoolFinalize(CPU& c) {
+#ifdef NX_P5R
+    if (sample_pools()) {
+        std::lock_guard guard(pool_sample_lock);
+        pool_samples.erase(c.x[0]);
+    }
+#endif
     wait_submits_so_far(kWaitInvalidate);  // a submit replayed on another thread may still read it
     worker_finish();                    // the replay thread may still read it
     gpu_wait(gpu_write_back_serial());  // NX_ASYNC_GPU: no compute result lands in freed memory
@@ -279,10 +350,18 @@ void BufferInitialize(CPU& c) {  // NVNboolean (NVNbuffer*, const NVNbufferBuild
         b.memory = pool_host(*p, b.offset);
         b.gpu = p->gpu + b.offset;
     }
+#ifdef NX_P5R
+    note_range(guest, b.pool, b.offset, b.size);
+#endif
     c.x[0] = 1;
 }
 
-void BufferFinalize(CPU& c) { destroy(c.x[0]); }
+void BufferFinalize(CPU& c) {
+#ifdef NX_P5R
+    note_range(c.x[0]);
+#endif
+    destroy(c.x[0]);
+}
 
 void BufferMap(CPU& c) {
     auto* b = get<Buffer>(c.x[0]);
@@ -414,6 +493,9 @@ void TextureInitialize(CPU& c) {  // NVNboolean (NVNtexture*, const NVNtextureBu
         t.memory = pool_host(*p, t.offset);
         t.gpu = p->gpu + t.offset;
     }
+#ifdef NX_P5R
+    note_range(guest, t.pool, t.offset, t.storage_size);
+#endif
     if (g_trace || trace_textures())
         log("nvn: texture %llx: memory %llx target %u format %#x %ux%ux%u levels %u samples %u flags %x size %llx block height %u "
             "swizzle %u%u%u%u", (unsigned long long)guest, (unsigned long long)t.memory, t.target, t.format, t.width, t.height, t.depth, t.levels,
@@ -505,6 +587,9 @@ void expire_kept() {
 
 void TextureFinalize(CPU& c) {
     auto guard = reinit_guard();
+#ifdef NX_P5R
+    note_range(c.x[0]);
+#endif
     uint64_t guest = c.x[0];
     if (trace_textures()) log("nvn: texture %llx finalized", (unsigned long long)guest);
     static const bool old = texture_race_old();

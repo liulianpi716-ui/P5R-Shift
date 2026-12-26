@@ -8,6 +8,14 @@
 extern "C" int prompt_input_test() {
     using namespace nx::plat;
     assert(!pad_profile(-1) && !pad_profile(PromptCount));
+    for (int fixed = SwitchPad; fixed < PromptCount; ++fixed)
+        for (int active = -1; active < PromptCount; ++active) {
+            assert(resolve_prompt(active, PS5Pad, false, fixed) == fixed);
+            assert(resolve_prompt(active, SwitchPad, true, fixed) == fixed);
+        }
+    assert(resolve_prompt(-1, PS4Pad, false, -1) == PS4Pad);
+    assert(resolve_prompt(-1, PS4Pad, true, -1) == XboxPad);
+    assert(resolve_prompt(Keycaps, PS4Pad, true, -1) == Keycaps);
     for (int profile = SwitchPad; profile < PromptCount; ++profile) {
         for (unsigned slot = 0; slot < 4; ++slot) {
             unsigned game = profile_face(profile, slot);

@@ -44,6 +44,9 @@ const game::Info game::kInfo = {"p5r", "Persona 5 Royal", 0x01005CA01580E000ull,
                                 "private/p5r", 0 /* main.npdm: no system resource (SDK 13) */,
                                 "708BCACA873EA32B" /* 1.0.0, the base game without the update */};
 
+// The interval setter and QueuePresentTexture run on the presenting guest thread.
+thread_local bool p5r_high_rate = false;
+thread_local int p5r_high_rate_fps = 120;
 static void key_refresh_ready(CPU& c);
 uint64_t system_read_begin(uint64_t buffer, uint64_t capacity);
 std::string system_read_end(uint64_t sequence);
@@ -296,6 +299,80 @@ void bookmark_observe(plat::PadState& p) {
 }
 constexpr double kTicks = 19.2e6;  // the system tick the engine times its frames with
 
+namespace {
+enum Trainer { Ammo, Fishing, Hp, Sp, SkillCost, Items, MaxXp, XpRate, Speed, Knockout, Damage, Defense, Count };
+std::atomic<double> trainer[Count]{};
+uint64_t hp_fn, sp_fn, item_fn, xp_fn;
+static double rate(Trainer id) {
+    double n = trainer[id].load(std::memory_order_relaxed);
+    return n ? n : 1.0;
+}
+// f73090 converts the current frame to seconds and tail-calls the task dispatcher.
+// Scale only that frame's input. Keep presentation, touch gain and timer reads unchanged.
+static uint64_t dispatch_fn;
+static void speed_dispatch(CPU& c) {
+    if (c.x[30] == g_main_base + 0xfe76b4) {
+        const double speed = rate(Speed);
+        const float raw = c.v[0].f32[0];
+        if (speed != 1.0) c.v[0].f32[0] = float(raw * speed);
+        if (plat::kDiagnostics) {
+            static thread_local double last = 0;
+            if (last != speed && raw > 0) {
+                log("p5r speed: x%.12g dispatch %.3f -> %.3f ms", speed, raw * 1000.0, c.v[0].f32[0] * 1000.0);
+                last = speed;
+            }
+        }
+    }
+    call(c, dispatch_fn);
+}
+
+static void adjust_hp(CPU& c) {
+    const int32_t delta = int32_t(c.x[1]);
+    if (delta < 0) {
+        const bool party = (ld<uint8_t>(c.x[0]+3) & 8) != 0;
+        const uint64_t lr = c.x[30]-g_main_base;
+        const bool cost = lr == 0x9c320 || lr == 0x6fab4c;
+        if (party && (trainer[Hp] || (cost && trainer[SkillCost]))) c.x[1] = 0;
+        else if (!cost) {
+            double loss = -double(delta);
+            if (party) loss = std::max(1.0,loss/rate(Defense));
+            else if (trainer[Knockout]) loss = ld<uint32_t>(c.x[0]+12);
+            else loss *= rate(Damage);
+            c.x[1] = uint32_t(-int32_t(std::min<double>(loss,INT32_MAX)));
+        }
+    }
+    call(c,hp_fn);
+}
+static void adjust_sp(CPU& c) {
+    if (trainer[Sp] && int32_t(c.x[1])<0 && (ld<uint8_t>(c.x[0]+3)&8)) c.x[1]=0;
+    call(c,sp_fn);
+}
+static void adjust_item(CPU& c) {
+    // Preserve existing inventory when consuming, not on scripted removals or key item updates.
+    if (trainer[Items] && (c.x[0]>>12 & 15)==3) {
+        CPU query=c;
+        call(query,g_main_base+0x88bfc0);
+        if (uint8_t(c.x[1]) < uint8_t(query.x[0])) return;
+    }
+    call(c,item_fn);
+}
+static void adjust_xp(CPU& c) {
+    // Only battle settlement. Leave fusion, scripted rewards and the reward summary intact.
+    if ((trainer[MaxXp] || trainer[XpRate]) && c.x[0]) {
+        const uint64_t rewards=c.x[0]+4;
+        const auto amount=ld<uint32_t>(rewards);
+        if (amount && amount <= 9999999) {
+            const auto scaled=trainer[MaxXp] ? 9999999u : uint32_t(std::min(9999999.0,amount*rate(XpRate)));
+            st<uint32_t>(rewards,scaled);
+            call(c,xp_fn);
+            if (ld<uint32_t>(rewards)==scaled) st<uint32_t>(rewards,amount);
+            return;
+        }
+    }
+    call(c,xp_fn);
+}
+}
+
 int target_fps() {
     uint64_t p = ld<uint64_t>(g_main_base + 0x2209f50);
     return p ? int(ld<uint32_t>(p + 0x84)) : 0;
@@ -321,8 +398,19 @@ int forced_fps() {
     return fps;
 }
 
+int requested_high_rate_cap() {
+    const int requested = env_int("NX_FPS_CAP", 30);
+    return requested == 90 || requested == 120 ? requested : 0;
+}
+
+bool high_rate_requested() {
+    static const bool enabled = env_int("NX_P5R_AUTO_FPS", 1) != 0 && !forced_fps();
+    return enabled && requested_high_rate_cap() != 0;
+}
+
 int cap_fps() {
-    static const int fps = env_int("NX_FPS_CAP", 30) >= 60 ? 60 : 30;
+    if (p5r_high_rate) return p5r_high_rate_fps;
+    const int fps = env_int("NX_FPS_CAP", 30) >= 60 ? 60 : 30;
     return fps;
 }
 
@@ -367,6 +455,12 @@ int paced_target(uint64_t period, int used) {
     const int cap = cap_fps(), lo = min_fps();
     static double debt = 0, expect = 0;
     static int slow_streak = 0;
+    static int previous_cap = cap;
+    if (previous_cap != cap) {
+        previous_cap = cap;
+        debt = expect = 0;
+        slow_streak = 0;
+    }
     const double raw_s = double(period) / kTicks;
     const bool is_slow = raw_s > 1.25 / double(cap);
     slow_streak = is_slow ? (slow_streak + 1) : 0;
@@ -444,7 +538,7 @@ uint64_t game_clock() {
     if (real < 3 * uint64_t(kTicks)) return r;
     // Logged when the game is off real time or the device under the cap (the target then moves).
     const double fps = double(frames) * kTicks / double(real);
-    if (game * 100 < real * 97 || std::abs(steps / double(real) - 1.0) > 0.02 || fps < cap_fps() * 0.95)
+    if ((plat::kDiagnostics && high_rate_requested()) || game * 100 < real * 97 || std::abs(steps / double(real) - 1.0) > 0.02 || fps < cap_fps() * 0.95)
         log("p5r: game clock %.1f s, steps %.1f s in %.1f s real, %.1f fps (target %d-%d), %llu of %llu frames cut "
             "(longest %.0f ms)", double(game) / kTicks, steps / kTicks, double(real) / kTicks, fps, lowest, highest,
             (unsigned long long)cut, (unsigned long long)frames, double(longest) * 1e3 / kTicks);
@@ -509,14 +603,21 @@ void scan_tasks() {
         if (now != trace) log("p5r: task trace %s", now ? "on" : "off");
         trace = now;
     }
-    if (calls++ % 4 && !g_scene_boot && !g_scene_loading && !(bookmark_mode && (bookmark_active || !bookmark_started))) return;
+    if (calls++ % 4 && !p5r_high_rate && !high_rate_requested() && !g_scene_boot && !g_scene_loading && !(bookmark_mode && (bookmark_active || !bookmark_started))) return;
     t_fast_load = FastLoad::Off;
+    const bool was_high = p5r_high_rate;
+    p5r_high_rate = false;
+    p5r_high_rate_fps = requested_high_rate_cap() ? requested_high_rate_cap() : 120;
     const uint64_t g = ld<uint64_t>(g_main_base + 0x2209f50);
     if (!g) return;
     static std::vector<std::string> last;
     std::vector<std::string> cur;
     bool title = false, event = false, battle = false, skip = false, movie = false, logo = false;
     bool network = false, net_login = false, camp_main = false;
+    bool field_pad = false, field_camera = false, field_fade = false, general_script = false;
+    bool event_skip = false, scenario_battle_01 = false;
+    bool event_post_effect = false, event_ctrl_fade = false, map_scenario = false;
+    std::string active_scenario_task, active_general_task;
     int n = 0;
     for (uint64_t t = ld<uint64_t>(g + 0x2c40); t && n < 400; t = ld<uint64_t>(t + 0x80), n++) {
         const uint64_t name = ld<uint64_t>(t + 0x18);
@@ -535,6 +636,18 @@ void scan_tasks() {
                 if (state >= 7) g_scene_boot = false;
             }
         }
+        if (high_rate_requested()) {
+            field_fade |= name_is(name, len, "fld_fade_sync");
+            field_pad |= name_is(name, len, "fld Pad LOG");
+            field_camera |= name_is(name, len, "field camera CTRL");
+        }
+        event_skip |= name_is(name, len, "EventSkip");
+        scenario_battle_01 |= name_is(name, len, "D00_SCENARIO_BATTLE_01") ||
+                              name_is(name, len, "D00_03_SCENARIO_BATTLE_01");
+        event_post_effect |= name_is(name, len, "EventCtrlPostEffect");
+        event_ctrl_fade |= name_is(name, len, "EventCtrlFade");
+        const bool scenario = scenario_event(name, len);
+        map_scenario |= scenario;
         title = title || name_is(name, len, "TITLE_DRAW");
         event = event || name_is(name, len, "event_proc");
         if (g_scene_loading && name_is(name, len, "EventSkip")) {
@@ -546,24 +659,26 @@ void scan_tasks() {
         logo = logo || name_is(name, len, "LOGO_DRAW");
         network = network || name_is(name, len, "GAME_SEQUENCE_NEWTORK");
         net_login = net_login || name_is(name, len, "netLoginProc");
-        skip = skip || name_is(name, len, "EventSkip") || scenario_event(name, len) || name_starts(name, len, "General_") ||
+        const bool general = name_starts(name, len, "General_");
+        general_script |= general;
+        if (scenario && active_scenario_task.empty() && name && len && len < 64)
+            for (uint32_t k = 0; k < len; k++) active_scenario_task += char(ld<uint8_t>(name + k));
+        if (general && active_general_task.empty() && name && len && len < 64)
+            for (uint32_t k = 0; k < len; k++) active_general_task += char(ld<uint8_t>(name + k));
+        skip = skip || event_skip || scenario || general ||
                name_starts(name, len, "bustupLipAnim");
         movie = movie || name_is(name, len, "MOVIE_DRAW");
-        if (name_starts(name, len, "General_") || scenario_event(name, len)) {
-            std::string s;
-            if (name && len && len < 64)
-                for (uint32_t k = 0; k < len; k++) s += char(ld<uint8_t>(name + k));
-            if (!s.empty() && s != g_current_field_task) {
-                g_current_field_task = s;
-                log("p5r: active field map script: %s", g_current_field_task.c_str());
-            }
-        }
         if (!trace) continue;
         std::string str;
         if (name && len && len < 64)
             for (uint32_t k = 0; k < len; k++) str += char(ld<uint8_t>(name + k));
         for (char& ch : str) if (ch == ' ') ch = '_';
         cur.push_back(str.empty() ? "?" : str);
+    }
+    const std::string& active_script = active_scenario_task.empty() ? active_general_task : active_scenario_task;
+    if (active_script != g_current_field_task) {
+        g_current_field_task = active_script;
+        log("p5r: active field map script: %s", g_current_field_task.c_str());
     }
     // Only the resource initialization before New Game can run unpaced. Keep the normal
     // cap from the scheduler onward, including the very first frame of the event.
@@ -616,7 +731,48 @@ void scan_tasks() {
     if (field != g_field_scene)
         log("p5r: field scene %s: the target %s", field ? "starts" : "ends",
             field ? "follows the device in steps of the cap, a half or a third of it" : "stays at 30 or more");
+#if defined(__ANDROID__)
+    static bool previous_battle = false, have_memory_state = false;
+    if (!have_memory_state || scene != g_scene || field != g_field_scene || battle != previous_battle)
+        plat::notify_scene_memory();
+    have_memory_state = true;
+    previous_battle = battle;
+#endif
     g_scene = scene, g_field_scene = field;
+    // Allow the casino battle intros as soon as their scenario tasks are present.
+    const bool battle_01_event = scenario_battle_01 && event && !battle;
+    const bool eligible = high_rate_requested() && n < 400 && !g_scene_boot && !g_scene_loading &&
+        !title && !movie && !logo && !network && !net_login;
+    const bool realtime_event = event && event_post_effect && event_ctrl_fade && event_skip && !battle;
+    const bool map_camera_script = map_scenario && field_pad && field_camera && !event;
+    const bool known_scene = (!event || battle_01_event || realtime_event) && !field_fade &&
+        (battle || (!skip && (camp_main || (field_pad && field_camera))) ||
+         (general_script && event_skip && field_pad && field_camera) || battle_01_event || realtime_event || map_camera_script);
+    // Bridge short task gaps and fades between realtime scenes. Never renew from a bridged frame.
+    static uint64_t last_gate_ns = 0;
+    if (eligible) {
+        const uint64_t now = plat::monotonic_ns();
+        if (known_scene) last_gate_ns = now;
+        p5r_high_rate = known_scene || (was_high && ((!event && (!skip || general_script || field_fade || map_scenario || (field_pad && field_camera))) ||
+            (event && !battle && ((event_post_effect && event_ctrl_fade) || map_scenario))) &&
+            last_gate_ns && now - last_gate_ns <= 2'500'000'000ull);
+    }
+    if (!p5r_high_rate) last_gate_ns = 0;
+    if (was_high != p5r_high_rate)
+        log("p5r: adaptive cap %d (field=%d camp=%d)", cap_fps(), field_pad && field_camera, camp_main);
+    if (plat::kDiagnostics && high_rate_requested()) {
+        static bool have_gate = false, prev_battle = false, prev_event = false, prev_skip = false;
+        static bool prev_movie = false, prev_camp = false, prev_field = false, prev_fade = false, prev_high = false;
+        const bool field_gate = field_pad && field_camera;
+        if (!have_gate || battle != prev_battle || event != prev_event || skip != prev_skip || movie != prev_movie ||
+            camp_main != prev_camp || field_gate != prev_field || field_fade != prev_fade || p5r_high_rate != prev_high) {
+            log("p5r: fps gate battle=%d event=%d skip=%d movie=%d camp=%d field=%d fade=%d high=%d cap=%d",
+                battle, event, skip, movie, camp_main, field_gate, field_fade, p5r_high_rate, cap_fps());
+            have_gate = true;
+            prev_battle = battle, prev_event = event, prev_skip = skip, prev_movie = movie;
+            prev_camp = camp_main, prev_field = field_gate, prev_fade = field_fade, prev_high = p5r_high_rate;
+        }
+    }
     // Films hide the 3D: the depth pyramid the culling reads need not come back to memory meanwhile (runtime).
     static bool paused = false;
     if (movie != paused) {
@@ -707,7 +863,7 @@ void mouse_peripheral_trace(CPU& c) {
 bool touch_mouse_mode_enabled() {
     const char* mode = std::getenv("NX_CAMERA_MODE");
     const char* legacy = std::getenv("NX_TOUCH_MOUSE");
-    return (mode && (std::strcmp(mode, "touch") == 0 || std::strcmp(mode, "swipe") == 0))
+    return plat::physical_mouse_active() || (mode && (std::strcmp(mode, "touch") == 0 || std::strcmp(mode, "swipe") == 0))
             || (legacy && std::strcmp(legacy, "1") == 0);
 }
 
@@ -719,9 +875,20 @@ void mouse_update_trace(CPU& c) {
     bool touch_mouse_click = false;
     static uint8_t touch_mouse_click_frames = 0;
     static bool touch_mouse_click_release_pending = false;
+    const bool physical = plat::physical_mouse_active();
+    const auto mouse = physical ? plat::take_mouse_buttons() : plat::MouseButtons{};
+    static bool was_physical = false;
+    if (physical || was_physical) {
+        touch_mouse_click_frames = 0;
+        touch_mouse_click_release_pending = false;
+        // F25DF8 consumes bits 0/1; F25DD8 reads a signed 16-bit scroll delta.
+        std::memcpy(reinterpret_cast<void*>(g_main_base + 0x2326f38), &mouse.buttons, sizeof(mouse.buttons));
+        std::memcpy(reinterpret_cast<void*>(g_main_base + 0x2326f20), &mouse.wheel, sizeof(mouse.wheel));
+        was_physical = physical;
+    }
     if (touch_mouse_mode_enabled()) {
         const bool queued_click = plat::take_touch_mouse_click();
-        if (queued_click && manager && count) touch_mouse_click_frames = 2;
+        if (!physical && queued_click && manager && count) touch_mouse_click_frames = 2;
         if (!manager || !count) {
             touch_mouse_click_frames = 0;
             touch_mouse_click_release_pending = false;
@@ -755,13 +922,13 @@ void mouse_update_trace(CPU& c) {
                                                          0.0f, height - 1.0f));
             touch_mouse_click = touch_mouse_click_frames != 0;
             if (touch_mouse_click_frames) --touch_mouse_click_frames;
-            const uint8_t mouse_buttons = touch_mouse_click ? 1u : 0u;
+            const uint8_t mouse_buttons = physical ? mouse.buttons : (touch_mouse_click ? 1u : 0u);
             std::memcpy(reinterpret_cast<void*>(g_main_base + 0x2326f10), &mouse_x, sizeof(mouse_x));
             std::memcpy(reinterpret_cast<void*>(g_main_base + 0x2326f14), &mouse_y, sizeof(mouse_y));
             std::memcpy(reinterpret_cast<void*>(g_main_base + 0x2326f38), &mouse_buttons, sizeof(mouse_buttons));
             static std::atomic<uint64_t> previous_touch_mouse{~uint64_t(0)};
             const uint64_t packed = (uint64_t(mouse_x) << 33) | (uint64_t(mouse_y) << 1) | uint64_t(mouse_buttons);
-            if (previous_touch_mouse.exchange(packed, std::memory_order_relaxed) != packed)
+            if (!physical && previous_touch_mouse.exchange(packed, std::memory_order_relaxed) != packed)
                 log("p5r touch mouse state x=%u y=%u button=%u", mouse_x, mouse_y, mouse_buttons);
             static std::atomic<uint32_t> touch_mouse_updates{0};
             const uint32_t n = touch_mouse_updates.fetch_add(1, std::memory_order_relaxed);
@@ -796,6 +963,10 @@ void mouse_update_trace(CPU& c) {
             (unsigned long long)input_x_addr);
     }
     call(c, g_mouse_update_hook);
+    if (mouse.wheel) {
+        const int16_t zero = 0;
+        std::memcpy(reinterpret_cast<void*>(g_main_base + 0x2326f20), &zero, sizeof(zero));
+    }
     if (touch_mouse_click && touch_mouse_click_frames == 0) {
         const uint8_t released = 0;
         std::memcpy(reinterpret_cast<void*>(g_main_base + 0x2326f38), &released, sizeof(released));
@@ -851,7 +1022,15 @@ void mouse_camera_trace(CPU& c) {
         const uint64_t manager = ld<uint64_t>(g_main_base + 0x22ab7f0);
         const float width = manager ? ld<float>(manager + 0x10) : 0.0f;
         const float height = manager ? ld<float>(manager + 0x14) : 0.0f;
-        if (!g_touch_mouse_ui && delta.window_width && delta.window_height && width > 0.0f && height > 0.0f) {
+        if (delta.physical && !g_touch_mouse_ui && !g_touch_mouse_event_or_battle && (delta.x || delta.y)) {
+            // Captured Android mouse movement is already relative. Leave sensitivity to the game.
+            const int16_t dx = int16_t(delta.x), dy = int16_t(delta.y);
+            input_x_addr = g_main_base + 0x2326f18;
+            input_y_addr = g_main_base + 0x2326f1c;
+            std::memcpy(reinterpret_cast<void*>(input_x_addr), &dx, sizeof(dx));
+            std::memcpy(reinterpret_cast<void*>(input_y_addr), &dy, sizeof(dy));
+            injected = touch_delta_active = true;
+        } else if (!g_touch_mouse_ui && delta.window_width && delta.window_height && width > 0.0f && height > 0.0f) {
             const float window_width = delta.window_width, window_height = delta.window_height;
             float viewport_width = window_width, viewport_height = window_height;
             const char* stretch_env = std::getenv("NX_STRETCH");
@@ -861,7 +1040,12 @@ void mouse_camera_trace(CPU& c) {
                 viewport_width = width * scale;
                 viewport_height = height * scale;
             }
-            const float touch_sensitivity = std::clamp(env_int("NX_TOUCH_CAMERA_SENS", 250), 0, 625) / 100.0f;
+            // Touch supplies displacement, but the game integrates it as a per-step camera control.
+            // Preserve the 60 Hz response. Corridor swipe tests show a smaller gain is needed above 60.
+            const int target = target_fps();
+            const float hz = target > 0 ? float(std::clamp(target, 30, 120)) : 60.0f;
+            const float gain = hz <= 60.0f ? hz / 60.0f : 1.0f + (hz - 60.0f) / 80.0f;
+            const float touch_sensitivity = std::clamp(env_int("NX_TOUCH_CAMERA_SENS", 375), 0, 625) / 100.0f * gain;
             const int16_t dx = int16_t(std::clamp(float(delta.x) * window_width / 65535.0f * width / viewport_width *
                                                       touch_sensitivity,
                                                   -32768.0f, 32767.0f));
@@ -940,8 +1124,8 @@ void interval_setter_hook(CPU& c) {
     frame_origin();
     const int now = target_fps();
     int fps = forced_fps();
-    const int interval = fps ? std::clamp(60 / fps, 1, 4) : 60 / cap_fps();
-    if (!fps) fps = !auto_fps() ? cap_fps() : period ? paced_target(period, now) : now;
+    const int interval = fps ? std::clamp(60 / fps, 1, 4) : (cap_fps() == 30 ? 2 : 1);
+    if (!fps) fps = !auto_fps() ? cap_fps() : period ? paced_target(period, now) : (high_rate_requested() ? std::min(now, cap_fps()) : now);
     if (fps > 0 && now > 0 && now != fps) {
         static int last_logged_fps = 0;
         static uint64_t last_log_ns = 0;
@@ -1477,6 +1661,9 @@ static std::string key_action_values(uint64_t p) {
     }
     return values;
 }
+#if !defined(_WIN32)
+static void action_track_export(uint64_t k, uint64_t p);
+#endif
 static void key_save_trace(CPU& c, bool loading) {
     const uint64_t p = c.x[2], lr = c.x[30] - g_main_base;
     const unsigned a = uint32_t(c.x[0]), b = uint32_t(c.x[1]);
@@ -1491,6 +1678,11 @@ static void key_save_trace(CPU& c, bool loading) {
                                      ? key_action_values(before + 0x18) : "";
     call(c, loading ? g_save_load : g_save_export);
     const uint64_t after = key_trace_table(), result = c.x[0];
+#if !defined(_WIN32)
+    if (g_action_bindings && !loading && a == 7 && b == 0x60009 && lr == 0x108c3b8 &&
+        result == p + 0x1900 && after && after == before && key_trace_readable(p, 0xa6) &&
+        key_trace_readable(after, 0xbe)) action_track_export(after, p);
+#endif
     if (action_sample && result == p + 0x1900)
         log("p5r action load: p=%llx K=%llx -> %llx source=%s before=%s after=%s",
             (unsigned long long)p, (unsigned long long)before, (unsigned long long)after, source.c_str(),
@@ -1605,6 +1797,36 @@ static bool action_publish(const std::string& path, const std::string& data) {
     if (!ok) std::remove(temp.c_str());
     return ok;
 }
+// Imported SYSTEM blocks can contain another platform's defaults. Only trust
+// a locally observed change once the game reads that same table back.
+using ActionTable = std::array<uint16_t, 83>;
+static uint64_t g_action_table = 0;
+static std::string g_action_profile;
+static ActionTable g_action_native{}, g_action_observed{};
+static std::string action_delta(const ActionTable& native, const ActionTable& values) {
+    using namespace p5r_actions;
+    std::ostringstream out;
+    out << build << "\n";
+    for (int id : ids) if ((editable(id) || managed(id)) && values[id] != native[id])
+        out << id << " " << native[id] << " " << values[id] << "\n";
+    return out.str();
+}
+static void action_track_export(uint64_t k, uint64_t p) {
+    using namespace p5r_actions;
+    std::lock_guard<std::mutex> lock(g_action_files_lock);
+    if (k != g_action_table || g_action_profile.empty()) return;
+    ActionTable current = g_action_observed;
+    for (int id : ids) if (editable(id) || managed(id)) {
+        current[id] = ld<uint16_t>(k + 0x18 + 2 * id);
+        if (current[id] != ld<uint16_t>(p + 2 * id) ||
+            (!mask(current[id]) && (editable(id) || current[id]))) return;
+    }
+    if (current == g_action_observed) return;
+    if (action_publish(g_action_profile + ".next", action_delta(g_action_native, current))) {
+        g_action_observed = current;
+        log("p5r actions: recorded local edit for readback");
+    }
+}
 static void action_apply_loaded(const SystemParse& ctx) {
     using namespace p5r_actions;
     const std::string uid = ctx.candidate.scope.substr(0, 32);
@@ -1623,6 +1845,27 @@ static void action_apply_loaded(const SystemParse& ctx) {
     std::lock_guard<std::mutex> lock(g_action_files_lock);
     const std::string dir = plat::data_root() + "/p5r-action-bindings";
     if (mkdir(dir.c_str(), 0777) != 0 && access(dir.c_str(), F_OK) != 0) return;
+    ActionTable native{};
+    for (int id : ids) native[id] = ld<uint16_t>(k + 0x18 + 2 * id);
+    const std::string profile = dir + "/" + uid + ".local";
+    const std::string delta = action_delta(native, ctx.values);
+    std::string record;
+    bool trusted = action_read(profile, record) && record == delta;
+    if (action_read(profile + ".next", record) && record == delta) {
+        trusted = true;
+        std::rename((profile + ".next").c_str(), profile.c_str());
+    }
+    ActionTable target = native;
+    unsigned ignored = 0;
+    for (int id : ids) if ((editable(id) || managed(id)) && ctx.values[id] != native[id]) {
+        if (trusted) target[id] = ctx.values[id];
+        else ++ignored;
+    }
+    g_action_table = k;
+    g_action_profile = profile;
+    g_action_native = native;
+    g_action_observed = target;
+    log("p5r actions: local=%d ignored=%u", int(trusted), ignored);
     // A claim from this process is never considered a cold readback.
     if (DIR* d = opendir(dir.c_str())) {
         const std::string prefix = uid + ".claimed.";
@@ -1644,12 +1887,11 @@ static void action_apply_loaded(const SystemParse& ctx) {
     }
     std::ostringstream snapshot;
     snapshot << "P5RS1\n" << build << "\n" << uid << "\n";
-    for (int id : ids) snapshot << id << " " << ctx.values[id] << "\n";
+    for (int id : ids) snapshot << id << " " << target[id] << "\n";
     if (!action_publish(dir + "/" + uid + ".snapshot", snapshot.str())) {
         log("p5r actions: snapshot publication failed");
         return;
     }
-    std::array<uint16_t, 83> target = ctx.values;
     const std::string pending = dir + "/" + uid + ".pending";
     std::string data;
     Request r;
@@ -1657,8 +1899,8 @@ static void action_apply_loaded(const SystemParse& ctx) {
         if (!decode(data, uid, r)) {
             log("p5r actions: invalid pending request");
         } else {
-            int state = compare(r, ctx.values);
-            if (state == 0 && !valid_derived(r, ctx.values)) state = -1;
+            int state = compare(r, target);
+            if (state == 0 && !valid_derived(r, target)) state = -1;
             const std::string name = uid + ".claimed." + r.id;
             const std::string claimed = dir + "/" + name;
             if (access(claimed.c_str(), F_OK) != 0 && std::rename(pending.c_str(), claimed.c_str()) == 0) {
@@ -2347,14 +2589,58 @@ static void key_query_trace(CPU& c) {
     }
     call(c, g_key_query_original);
 }
+extern uint64_t guest_memory_budget;
+
+// Keep the original CPU pool when there is room for the larger guest heap.
+// Decide before nnMain: live NVN objects retain pointers into these pools.
+static unsigned grow_guest_heap(unsigned extra_mib) {
+    const char* mode = std::getenv("NX_P5R_GROW_HEAP");
+    if (mode && !std::strcmp(mode, "0")) return 0;
+#if defined(__ANDROID__)
+    unsigned long long total_kib = 0, available_kib = 0;
+    if (FILE* file = std::fopen("/proc/meminfo", "r")) {
+        char line[160];
+        while (std::fgets(line, sizeof(line), file)) {
+            std::sscanf(line, "MemTotal: %llu kB", &total_kib);
+            std::sscanf(line, "MemAvailable: %llu kB", &available_kib);
+            if (total_kib && available_kib) break;
+        }
+        std::fclose(file);
+    }
+    const unsigned long long total_mib = total_kib >> 10;
+    const unsigned long long available_mib = available_kib >> 10;
+    unsigned growth_mib = 0;
+    if (total_mib >= 14336) growth_mib = extra_mib + 128;
+    else if (total_mib >= 10240) growth_mib = extra_mib + 64;
+    else if (total_mib >= 7168) growth_mib = extra_mib;
+    else if (available_kib >= (3584ull + extra_mib) * 1024) growth_mib = extra_mib;
+    else if (total_mib >= 5120 && available_mib >= 2048) growth_mib = extra_mib > 96 ? extra_mib - 96 : 0;
+    log("p5r memory: host available=%llu MiB requested extra=%u MiB total=%llu MiB growth=%u MiB",
+        available_mib, extra_mib, total_mib, growth_mib);
+    return growth_mib;
+#else
+    return mode && !std::strcmp(mode, "1") ? extra_mib : 0;
+#endif
+}
 void game::before_start(const char* main_build_id) {
     g_key_build_ok = main_build_id && std::strcmp(main_build_id, "708BCACA873EA32B") == 0;
     g_scene_boot = prepare_scene_test(main_build_id);
     g_scene_loading = g_scene_boot;
     const char* three_d_res = std::getenv("NX_3D_RES");
-    if (!main_build_id || std::strcmp(main_build_id, "708BCACA873EA32B") != 0 || !three_d_res ||
-        std::strcmp(three_d_res, "3840x2160") != 0)
-        return;
+    if (!g_key_build_ok || !three_d_res) return;
+    // Native keyboard composites scale with the 3D target. Reserve GPU space for
+    // startup and the casino battle -> field transition. Fall back to redistribution on low memory.
+    const unsigned transfer_mib = !std::strcmp(three_d_res, "3840x2160") ? 512 :
+                                  !std::strcmp(three_d_res, "2560x1440") ? 192 :
+                                  !std::strcmp(three_d_res, "1920x1080") ? 64 : 0;
+    // Special battles in the Velvet Room load additional graphics even at
+    // lower resolutions. Only grow the heap for this reserve; do not
+    // take more from the CPU pool on devices with little free memory.
+    unsigned growth_mib = transfer_mib;
+#if defined(__ANDROID__)
+    growth_mib += 192;
+#endif
+    if (!growth_mib) return;
 
     const LoadedModule* m = module_at(kModuleBase);
     if (!m || m->base != kModuleBase || m->info->text_size != 0x13187f0 ||
@@ -2365,21 +2651,33 @@ void game::before_start(const char* main_build_id) {
         ld<uint64_t>(m->base + 0x212fc68) != 0x6c400000 ||
         ld<uint64_t>(m->base + 0x212fc88) != 0x2a000000 ||
         ld<uint64_t>(m->base + 0x212fca8) != 0x28a00000) {
-        log("p5r: 2160p pool rebalance skipped, main build/table signature mismatch");
+        log("p5r: pool rebalance skipped, main build/table signature mismatch");
         return;
     }
 
     const uint64_t manager = ld<uint64_t>(m->base + 0x220b6d8);
     if (manager != m->base + 0x232d1a0 || ld<uint32_t>(manager) != 0 || ld<uint64_t>(manager + 0x30) ||
         ld<uint64_t>(manager + 0x38) || ld<uint64_t>(manager + 0x40) || ld<uint64_t>(manager + 0x48)) {
-        log("p5r: 2160p pool rebalance skipped, guest pools are already initialized");
+        log("p5r: pool rebalance skipped, guest pools are already initialized");
         return;
     }
 
-    st<uint64_t>(m->base + 0x212fc68, 0x58400000);  // CPU pool: 1732 -> 1412 MiB
-    st<uint64_t>(m->base + 0x212fc88, 0x2a000000);  // CPUGPU pool: 672 MiB, unchanged
-    st<uint64_t>(m->base + 0x212fca8, 0x3ca00000);  // GPU pool: 650 -> 970 MiB
-    log("p5r: 2160p guest pool budget moved 320 MiB from CPU to GPU before initialization");
+    growth_mib = grow_guest_heap(growth_mib);
+    const uint64_t growth = uint64_t(growth_mib) << 20;
+    if (growth_mib && guest_memory_budget == 0xCD500000ull &&
+        guest_memory_budget + growth <= kHeapMax) {
+        guest_memory_budget += growth;
+        st<uint64_t>(m->base + 0x212fca8, 0x28a00000 + growth);
+        log("p5r memory: expanded total=%u CPU=1732 shared=672 GPU=%u MiB",
+            unsigned(guest_memory_budget >> 20), 650 + growth_mib);
+        return;
+    }
+    if (!transfer_mib) return;
+    const uint64_t transfer = uint64_t(transfer_mib) << 20;
+    st<uint64_t>(m->base + 0x212fc68, 0x6c400000 - transfer);
+    st<uint64_t>(m->base + 0x212fca8, 0x28a00000 + transfer);
+    log("p5r: %s guest pool budget moved %u MiB from CPU to GPU before initialization",
+        three_d_res, transfer_mib);
 }
 
 void game::after_init() {
@@ -2415,6 +2713,23 @@ void game::after_init() {
     if (m && (g_interval_setter = hook_function(m->base + 0x1048ee0, interval_setter_hook))) {
         g_main_base = m->base;
 #if defined(__ANDROID__) && defined(NX_P5R)
+        if (g_key_build_ok && m->base==kModuleBase && m->info->text_size==0x13187f0 &&
+            ld<uint32_t>(g_main_base+0x8a3a60)==0x0b010108 && ld<uint32_t>(g_main_base+0x8a3aa0)==0x0b010108 &&
+            ld<uint32_t>(g_main_base+0x88c190)==0xa9bd7bfd && ld<uint32_t>(g_main_base+0x679790)==0x0b000114) {
+            hp_fn=hook_function(g_main_base+0x8a3a50,adjust_hp);
+            sp_fn=hook_function(g_main_base+0x8a3a90,adjust_sp);
+            item_fn=hook_function(g_main_base+0x88c190,adjust_item);
+            xp_fn=hook_function(g_main_base+0x679760,adjust_xp);
+            log("p5r features: HP=%d SP=%d items=%d xp=%d",!!hp_fn,!!sp_fn,!!item_fn,!!xp_fn);
+        }
+        if (g_key_build_ok && m->base == kModuleBase && m->info->text_size == 0x13187f0 &&
+            ld<uint32_t>(m->base + 0xfe76b0) == 0x97fe2e78 &&
+            ld<uint32_t>(m->base + 0xf730b4) == 0x14011847 &&
+            ld<uint32_t>(m->base + 0xfb91d0) == 0xfc190fe8 &&
+            ld<uint32_t>(m->base + 0xfb9200) == 0x4ea01c08) {
+            dispatch_fn = hook_function(m->base + 0xfb91d0, speed_dispatch);
+            log("p5r speed: dispatch=%d", !!dispatch_fn);
+        }
         const char* keyboard = std::getenv("NX_P5R_KEYBOARD");
         if ((!keyboard || std::strcmp(keyboard, "0")) && g_key_build_ok && m->base == kModuleBase &&
             m->info->text_size == 0x13187f0 &&
@@ -2439,13 +2754,12 @@ void game::after_init() {
         const char* pad_trace = std::getenv("NX_P5R_PAD_TRACE");
         const char* pad_trial = std::getenv("NX_P5R_XBOX_ZR_TEST");
         const char* style = std::getenv("NX_P5R_PAD_STYLE");
-        const char* map = std::getenv("NX_GAMEPAD_MAP");
         const char* layout = std::getenv("NX_GAMEPAD_LAYOUT");
         g_pad_trace = pad_trace && !std::strcmp(pad_trace, "1");
         g_pad_zr_trial = pad_trial && !std::strcmp(pad_trial, "1");
         const bool want_style = style && !std::strcmp(style, "xbox");
         const bool physical = !(layout && !std::strcmp(layout, "1"));
-        const bool supported = !(map && *map) && !(physical && plat::touch_enabled());
+        const bool supported = !(physical && plat::touch_enabled());
         const char* live = std::getenv("NX_P5R_LIVE_STYLE");
         const bool want_live = !live || std::strcmp(live, "0");
         if ((g_pad_trace || g_pad_zr_trial || want_style || want_live) && g_key_build_ok && m->base == kModuleBase &&
@@ -2568,8 +2882,7 @@ void game::after_init() {
             if (!g_key_query_original) g_title_config_safe = false;
             log("p5r key trace: %s", g_key_query_original ? "armed" : "skipped");
         }
-        const char* mouse_trace = std::getenv("NX_P5R_MOUSE_TRACE");
-        if ((mouse_trace && mouse_trace[0] == '1') || touch_mouse_mode_enabled()) {
+        { // Install before any mouse is attached so hot-plug works in either camera mode.
             const bool known_mouse_build =
                 m->base == kModuleBase && m->info->text_size == 0x13187f0 &&
                 ld<uint32_t>(m->base + 0xa82000) == 0x6db83bef &&
@@ -2637,6 +2950,98 @@ void game::first_frame() {}
 
 #if defined(__ANDROID__)
 #include <jni.h>
+#include <sys/mman.h>
+#include <fstream>
+static bool cheat_mode() {
+    std::ifstream config(nx::plat::data_root() + "/config.txt");
+    std::string line;
+    while (std::getline(config, line)) {
+        if (!line.empty() && line.back() == '\r') line.pop_back();
+        if (line == "NX_P5R_CHEATS=1") return true;
+    }
+    return false;
+}
+
+// Session switches for this specific Switch executable. Never patch the files on disk.
+extern "C" JNIEXPORT jdouble JNICALL
+Java_io_github_p5rrecomp_CheatPanel_effect(JNIEnv*, jclass, jint id, jdouble enable) {
+    using namespace nx;
+    if (id < 0 || id >= Count || !g_key_build_ok || !g_main_base || !plat::window_minimized() ||
+        (enable != 0 && !cheat_mode())) return -1;
+    if (id >= Hp) {
+        const bool multiplier = id==Speed || id==Damage || id==Defense || id==XpRate;
+        if (enable == 0) { trainer[id]=0; return 0; }
+        if ((id==Speed && !dispatch_fn) || (id==Sp && !sp_fn) || (id==Items && !item_fn) || ((id==MaxXp || id==XpRate) && !xp_fn)
+            || ((id==Hp || id==SkillCost || id==Damage || id==Defense || id==Knockout) && !hp_fn)) return -1;
+        if (enable > 0) {
+            if (multiplier ? enable > (id==Speed ? 10 : 9999) : enable != 1) return -1;
+            trainer[id]=enable;
+        }
+        return multiplier ? rate(Trainer(id)) : trainer[id].load();
+    }
+    // Ammunition debit entry; float interpolation before the bobber position store.
+    static constexpr struct { uint32_t offset, original, enabled, checkOffset, check; } sites[] = {
+        {0x8a64e0, 0x79452809, 0xd65f03c0, 0x8a64f4, 0x79052808},
+        {0xd6cdbc, 0x1e20282c, 0x1e2c100c, 0xd6cdd0, 0xbd12d34c}
+    };
+    const auto site = sites[id];
+    const auto addr = g_main_base + site.offset;
+    const auto current = ld<uint32_t>(addr);
+    if (ld<uint32_t>(g_main_base + site.checkOffset) != site.check ||
+        (current != site.original && current != site.enabled)) return -1;
+    if (enable < 0 || (current == site.enabled) == bool(enable)) return current == site.enabled;
+    const size_t size = getpagesize();
+    auto* page = reinterpret_cast<void*>(addr & ~(size - 1));
+    if (mprotect(page, size, PROT_READ | PROT_WRITE)) return -1;
+    *reinterpret_cast<uint32_t*>(addr) = enable ? site.enabled : site.original;
+    __builtin___clear_cache(reinterpret_cast<char*>(addr), reinterpret_cast<char*>(addr + 4));
+    if (mprotect(page, size, PROT_READ | PROT_EXEC)) {
+        log("p5r cheat: failed to restore guest text protection");
+        return -1;
+    }
+    return ld<uint32_t>(addr) == site.enabled;
+}
+
+
+extern "C" JNIEXPORT jbyteArray JNICALL
+Java_io_github_p5rrecomp_CheatPanel_field(JNIEnv* env, jclass, jint id, jbyteArray before, jbyteArray next) {
+    using namespace nx;
+    static constexpr struct { uint32_t offset; uint16_t size; } fields[] = {
+#include "ct_fields.inc"
+    };
+    if (id < 0 || size_t(id) >= sizeof(fields)/sizeof(fields[0]) || !g_key_build_ok ||
+        !g_main_base || !plat::window_minimized() || !cheat_mode()) {
+        log("p5r cheat: unavailable build=%d paused=%d mode=%d", int(g_key_build_ok), int(plat::window_minimized()), int(cheat_mode()));
+        return nullptr;
+    }
+    // Check both anchors in the running guest before touching a data block.
+    if (ld<uint32_t>(g_main_base + 0x8808c4) != 0xb945cd00 ||
+        ld<uint32_t>(g_main_base + 0x898ee4) != 0xb94dc500) return nullptr;
+    const auto f = fields[id];
+    const uint64_t addr = g_main_base + f.offset;
+    const VmInfo v = vm_query(addr);
+    if ((v.perm & 7) != 3 || addr < v.addr || v.size < f.size || addr - v.addr > v.size - f.size) return nullptr;
+    auto* data = reinterpret_cast<jbyte*>(addr);
+    jbyteArray out = env->NewByteArray(f.size);
+    if (!out) return nullptr;
+    if (next) {
+        if (!before || env->GetArrayLength(before) != f.size || env->GetArrayLength(next) != f.size) return nullptr;
+        std::vector<jbyte> old(f.size), value(f.size);
+        env->GetByteArrayRegion(before, 0, f.size, old.data());
+        env->GetByteArrayRegion(next, 0, f.size, value.data());
+        if (env->ExceptionCheck() || std::memcmp(data, old.data(), f.size)) return nullptr;
+        if (f.offset == 0x22725cc || f.offset == 0x22a2dc4) {
+            uint32_t amount;
+            std::memcpy(&amount, value.data(), sizeof(amount));
+            if (amount > (f.offset == 0x22725cc ? 9999999u : 9999u)) return nullptr;
+        }
+        std::memcpy(data, value.data(), f.size);
+        log("p5r cheat edit: field=%d bytes=%u", id, unsigned(f.size));
+    }
+    env->SetByteArrayRegion(out, 0, f.size, data);
+    return out;
+}
+
 extern "C" JNIEXPORT void JNICALL
 Java_io_github_p5rrecomp_GameActivity_markBookmarkPoint(JNIEnv*, jclass) {
     if (!nx::plat::kDiagnostics || !nx::bookmark_active || nx::bookmark_mode == 13) return;

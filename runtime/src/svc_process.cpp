@@ -14,6 +14,9 @@ namespace nx {
 
 // ---- svcGetInfo -------------------------------------------------------------------------------------------------
 
+// Set only before the guest starts. Both memory queries must report the same limit.
+uint64_t guest_memory_budget = 0xCD500000ull;
+
 uint64_t get_info(uint32_t type, uint32_t handle, uint64_t sub, uint32_t& rc) {
     (void)handle;
     rc = 0;
@@ -24,7 +27,7 @@ uint64_t get_info(uint32_t type, uint32_t handle, uint64_t sub, uint32_t& rc) {
         case 3: return kAliasSize;
         case 4: return kHeapBase;
         case 5: return kHeapMax;
-        case 6: return 0xCD500000;  // TotalMemoryAvailable (~3.2 GiB, like an application)
+        case 6: return guest_memory_budget;
         case 7: return heap_size() + 0x4000000;
         case 8: return 0;  // IsCurrentProcessBeingDebugged
         case 9: return 0;  // ResourceLimit handle
@@ -41,7 +44,7 @@ uint64_t get_info(uint32_t type, uint32_t handle, uint64_t sub, uint32_t& rc) {
             static uint64_t ctx = kernel_alloc(0x1000);
             return ctx;
         }
-        case 21: return 0xCD500000;
+        case 21: return guest_memory_budget;
         case 22: return heap_size() + 0x4000000;
         case 23: return 1;  // IsApplication
         case 0xF0000002: return 0;  // ThreadTickCount

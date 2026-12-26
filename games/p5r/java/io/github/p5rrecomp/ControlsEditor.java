@@ -40,6 +40,19 @@ public final class ControlsEditor extends Activity {
     private LinearLayout tool, selectedTools;
     private TextView collapse;
     private int selected = -1;
+    private static final int GEAR = 128; // outside the native layout's 128 slots
+    private TouchDeck.Key gear;
+    static TouchDeck.Key gear(Context c, String id) {
+        android.content.SharedPreferences p = c.getSharedPreferences("settings-button", MODE_PRIVATE);
+        return new TouchDeck.Key(0, 0, p.getFloat(id+".x", .5f), p.getFloat(id+".y", .112f),
+                p.getFloat(id+".r", .051f), p.getInt(id+".alpha", 100), 0);
+    }
+    private TouchDeck.Key keyAt(int i) { return i == GEAR ? gear : deck.keys.get(i); }
+    private void saveGear() {
+        getSharedPreferences("settings-button", MODE_PRIVATE).edit()
+                .putFloat(deck.id+".x",gear.x).putFloat(deck.id+".y",gear.y)
+                .putFloat(deck.id+".r",gear.r).putInt(deck.id+".alpha",gear.alpha).apply();
+    }
     private int opacity = 85;
     private boolean dirty;
     private boolean toolsCollapsed;
@@ -68,8 +81,21 @@ public final class ControlsEditor extends Activity {
         if (state != null) { toolX=state.getFloat("tx",-1);toolY=state.getFloat("ty",-1);selectedGroup=state.getInt("group");selected = state.getInt("selected", -1); dirty = state.getBoolean("dirty"); pendingDelete = state.getString("deleted"); }
         try { opacity = Math.max(0, Math.min(100, Integer.parseInt(c.get("NX_TOUCH_OPACITY")))); } catch (Exception ignored) { }
         try { sizeScale = Math.max(50, Math.min(160, Integer.parseInt(c.get("NX_TOUCH_SIZE")))) / 100f; } catch (Exception ignored) { }
+        gear = gear(this, deck.id);
+        if (state != null && state.containsKey("gear")) {
+            float[] g = state.getFloatArray("gear");
+            gear = new TouchDeck.Key(0,0,g[0],g[1],g[2],(int)g[3],0);
+        }
         art = new DeckArt(this);
-        root = new FrameLayout(this); root.setBackgroundColor(P5Theme.INK_BLACK);
+        root = new FrameLayout(this);
+        root.setBackgroundColor(P5Theme.INK_BLACK);
+        android.graphics.Bitmap frame = GameActivity.editorFrame;
+        if (getIntent().getBooleanExtra("use_game_frame", false) && frame != null) {
+            android.graphics.drawable.BitmapDrawable backdrop =
+                    new android.graphics.drawable.BitmapDrawable(getResources(), frame);
+            backdrop.setGravity(Gravity.FILL);
+            root.setBackground(backdrop);
+        }
         canvas = new EditorView(this); canvas.globalOpacity = opacity; root.addView(canvas, new FrameLayout.LayoutParams(-1,-1));
         buildTools(); setContentView(root); hideBars();
         canvas.addOnLayoutChangeListener((v,l,t,r,b,ol,ot,or,ob)->{if(r-l!=or-ol||b-t!=ob-ot)refreshSelected();});
@@ -108,9 +134,9 @@ public final class ControlsEditor extends Activity {
         top=Math.max(0,top);
         if(selectedTools.getVisibility()==View.VISIBLE && cardWidth>0){
             RectF card=new RectF(left,top,left+cardWidth,top+selectedTools.getHeight());
-            for(int i=0;i<deck.keys.size();i++){
-                TouchDeck.Key key=deck.keys.get(i);
-                if(i!=selected && (selectedGroup==0 || key.group!=selectedGroup))continue;
+            for(int i=0;i<=deck.keys.size();i++){
+                TouchDeck.Key key=i==deck.keys.size()?gear:deck.keys.get(i);
+                if((key==gear?GEAR:i)!=selected && (selectedGroup==0 || key.group!=selectedGroup))continue;
                 float cx=key.x*root.getWidth(), cy=key.y*root.getHeight();
                 float rx=halfWidthNorm(key)*root.getWidth()+dp(14),ry=radiusPx(key)+dp(14);
                 if(card.intersects(cx-rx,cy-ry,cx+rx,cy+ry)){
@@ -213,6 +239,10 @@ public final class ControlsEditor extends Activity {
             float dy=type==AXIS_Y?n/(float)canvas.getHeight()-coordinate(false):0;
             if(selectedGroup>0)moveTogether(selectedGroup,dx,dy);else moveKey(anchor,dx,dy);
         }else{
+            if(anchor==gear){
+                if(type==SIZE){gear.r=(n+15)/1000f;moveKey(gear,0,0);}
+                else gear.alpha=Math.max(10,n);
+            }
             for(TouchDeck.Key k:deck.keys)if(k==anchor||selectedGroup>0&&k.group==selectedGroup){
                 if(type==SIZE){k.r=(n+15)/1000f;moveKey(k,0,0);}else k.alpha=n;
             }
@@ -302,15 +332,15 @@ public final class ControlsEditor extends Activity {
         stopRepeat();anchor=null;
         selectedTools.removeAllViews();selectedTools.setVisibility(View.GONE);
         if(toolsCollapsed)return;
-        TouchDeck.Key k=selected>=0&&selected<deck.keys.size()?deck.keys.get(selected):null;
+        TouchDeck.Key k=selected==GEAR?gear:selected>=0&&selected<deck.keys.size()?deck.keys.get(selected):null;
         if(selectedGroup>0)for(TouchDeck.Key member:deck.keys)if(member.group==selectedGroup){k=member;break;}
         if(k==null)return;
         LinearLayout col=new LinearLayout(this);col.setOrientation(LinearLayout.VERTICAL);
         LinearLayout header=row();
-        String name=selectedGroup>0?tr("整组调整","Grupo","Group")+"  /  "+(k.source==4?(selectedGroup==1?"WASD":"IJKL"):selectedGroup==1?sourceName(k.source):tr("方向键","Cruceta","D-pad")):sourceName(k.source)+"  /  "+(k.source<4&&k.code==14?tr("移动摇杆","Palanca","Stick"):k.label());
+        String name=k==gear?tr("设置","Ajustes","Settings"):selectedGroup>0?tr("整组调整","Grupo","Group")+"  /  "+(k.source==4?(selectedGroup==1?"WASD":"IJKL"):selectedGroup==1?sourceName(k.source):tr("方向键","Cruceta","D-pad")):sourceName(k.source)+"  /  "+(k.source<4&&k.code==14?tr("移动摇杆","Palanca","Stick"):k.label());
         TextView title=label(name);title.setBackgroundColor(P5Theme.P5_RED);
         header.addView(title,new LinearLayout.LayoutParams(0,dp(28),1));
-        if(selectedGroup==0&&(k.source==4||k.code!=14))add(header,tr("删除","Borrar","Delete"),this::deleteKey,false);
+        if(k!=gear&&selectedGroup==0&&(k.source==4||k.code!=14))add(header,tr("删除","Borrar","Delete"),this::deleteKey,false);
         col.addView(header,dp(223),dp(36));
         anchor=k;
         slider(col,SIZE,tr("大小","Tamaño","Size"),225);
@@ -342,7 +372,7 @@ public final class ControlsEditor extends Activity {
         }
         if(fineMode!=MOVE)setMode(MOVE);
         float x=dx/(float)canvas.getWidth(),y=dy/(float)canvas.getHeight();
-        if(selectedGroup>0)moveTogether(selectedGroup,x,y);else moveKey(deck.keys.get(selected),x,y);
+        if(selectedGroup>0)moveTogether(selectedGroup,x,y);else moveKey(keyAt(selected),x,y);
         dirty=true;canvas.invalidate();syncBars();
     }
     private void deleteKey(){int controls=0;for(TouchDeck.Key k:deck.keys)if(k.source==4||k.code!=14)controls++;if(controls<=1||deck.keys.get(selected).source<4&&deck.keys.get(selected).code==14){toast(tr("至少保留一个按键","Debe quedar una tecla","Keep one non-stick key"));return;}deck.keys.remove(selected);selected=-1;change();}
@@ -363,7 +393,7 @@ public final class ControlsEditor extends Activity {
                     if (n==ids.size()) { duplicate(); return; }
                     if (ids.get(n).equals(deck.id)) return;
                     confirmDiscard(()->{
-                        deck=TouchDeck.load(c,ids.get(n));
+                        deck=TouchDeck.load(c,ids.get(n)); gear=gear(this,deck.id);
                         selected=-1;
                         pendingDelete=null;
                         dirty=false;
@@ -385,7 +415,7 @@ public final class ControlsEditor extends Activity {
     private void rename(){nameDialog(tr("重命名","Renombrar","Rename"),name->{deck.name=name;dirty=true;updateUi();});}
     private void nameDialog(String title,java.util.function.Consumer<String> done){EditText input=new EditText(this);input.setSingleLine(true);input.setHint(tr("1–30个字符","1–30 caracteres","1–30 characters"));new DeckPanel.Builder(this).setTitle(title).setView(input).setNegativeButton(tr("取消","Cancelar","Cancel"),null).setPositiveButton(tr("确定","Aceptar","OK"),(d,w)->{try{done.accept(TouchDeck.validateName(input.getText().toString()));}catch(Exception e){toast(tr("名称无效","Nombre no válido","Invalid name"));}}).show();}
     private void deleteDeck(){new DeckPanel.Builder(this).setMessage(tr("删除这个自定义布局？","¿Eliminar este diseño?","Delete this custom layout?")).setNegativeButton(tr("取消","Cancelar","Cancel"),null).setPositiveButton(tr("删除","Eliminar","Delete"),(d,w)->{Map<String,String> c=Launcher.readConfig(configFile());c.remove("NX_DECK_NAME_"+deck.id);c.remove("NX_TOUCH_LAYOUT_"+deck.id);pendingDelete=deck.id;deck=TouchDeck.load(c,"switch");selected=-1;dirty=true;updateUi();}).show();}
-    private void confirmReset(){new DeckPanel.Builder(this).setMessage(tr("恢复此布局的原始位置？","¿Restaurar posiciones?","Restore preset positions?")).setNegativeButton(tr("取消","Cancelar","Cancel"),null).setPositiveButton(tr("重置","Restablecer","Reset"),(d,w)->{deck.reset("1".equals(Launcher.readConfig(configFile()).get("NX_TOUCH_MIRROR")));dirty=true;selected=-1;updateUi();}).show();}
+    private void confirmReset(){new DeckPanel.Builder(this).setMessage(tr("恢复此布局的原始位置？","¿Restaurar posiciones?","Restore preset positions?")).setNegativeButton(tr("取消","Cancelar","Cancel"),null).setPositiveButton(tr("重置","Restablecer","Reset"),(d,w)->{gear=new TouchDeck.Key(0,0,.5f,.112f,.051f,100,0);deck.reset("1".equals(Launcher.readConfig(configFile()).get("NX_TOUCH_MIRROR")));dirty=true;selected=-1;updateUi();}).show();}
     private void chooseSource(){String[] source={"Switch","Xbox","PS4","PS5",tr("键盘","Teclado","Keyboard")};new DeckPanel.Builder(this).setTitle(tr("选择设备","Elige dispositivo","Choose device")).setItems(source,(d,n)->showKeys(n)).show();}
     private void showKeys(int src){
         String[] names=src==4?TouchDeck.KEYS:PadStyle.NAMES;
@@ -422,8 +452,8 @@ public final class ControlsEditor extends Activity {
                             deck=pendingImport; selected=-1; dirty=true; pendingDelete=null; updateUi();
                         }).show();}}catch(Exception e){toast(tr("布局文件无效","Archivo de diseño no válido","Invalid layout file"));}}
     private byte[] readLimited(Uri uri)throws Exception{try(InputStream in=getContentResolver().openInputStream(uri);ByteArrayOutputStream out=new ByteArrayOutputStream()){byte[] b=new byte[4096];int n;while((n=in.read(b))>0){if(out.size()+n>65536)throw new IllegalArgumentException();out.write(b,0,n);}return out.toByteArray();}}
-    @Override protected void onSaveInstanceState(Bundle out){super.onSaveInstanceState(out);out.putFloat("tx",toolX);out.putFloat("ty",toolY);out.putInt("group",selectedGroup);out.putString("deck",deck.pack());out.putString("id",deck.id);out.putString("name",deck.name);out.putInt("selected",selected);out.putBoolean("dirty",dirty);out.putString("deleted",pendingDelete);}
-    private void save(){Map<String,String> c=Launcher.readConfig(configFile());deck.save(c);if(pendingDelete!=null){c.remove("NX_DECK_NAME_"+pendingDelete);c.remove("NX_TOUCH_LAYOUT_"+pendingDelete);}if(Launcher.writeConfig(configFile(),c)){dirty=false;pendingDelete=null;toast(tr("布局已保存","Diseño guardado","Layout saved"));finish();}else toast(tr("无法保存配置","No se pudo guardar","Could not save"));}
+    @Override protected void onSaveInstanceState(Bundle out){super.onSaveInstanceState(out);out.putFloatArray("gear",new float[]{gear.x,gear.y,gear.r,gear.alpha});out.putFloat("tx",toolX);out.putFloat("ty",toolY);out.putInt("group",selectedGroup);out.putString("deck",deck.pack());out.putString("id",deck.id);out.putString("name",deck.name);out.putInt("selected",selected);out.putBoolean("dirty",dirty);out.putString("deleted",pendingDelete);}
+    private void save(){Map<String,String> c=Launcher.readConfig(configFile());deck.save(c);if(pendingDelete!=null){c.remove("NX_DECK_NAME_"+pendingDelete);c.remove("NX_TOUCH_LAYOUT_"+pendingDelete);}if(Launcher.writeConfig(configFile(),c)){saveGear();dirty=false;pendingDelete=null;toast(tr("布局已保存","Diseño guardado","Layout saved"));finish();}else toast(tr("无法保存配置","No se pudo guardar","Could not save"));}
     private void cancel(){if(dirty)new DeckPanel.Builder(this).setMessage(tr("放弃更改？","¿Descartar cambios?","Discard changes?")).setNegativeButton(tr("继续编辑","Seguir","Keep editing"),null).setPositiveButton(tr("放弃","Descartar","Discard"),(d,w)->finish()).show();else finish();}
     private void toast(String s){Toast.makeText(this,s,Toast.LENGTH_SHORT).show();}
     private float radiusPx(TouchDeck.Key k){return k.r*canvas.getHeight()*sizeScale;}
@@ -621,7 +651,15 @@ public final class ControlsEditor extends Activity {
         private float lastX, lastY;
         int globalOpacity = 85;
 
-        EditorView(Context c) { super(c); }
+        private android.graphics.Bitmap icon;
+        EditorView(Context c) {
+            super(c);
+            try(java.io.InputStream in=c.getAssets().open("controls/settings.png")){
+                android.graphics.BitmapFactory.Options opts=new android.graphics.BitmapFactory.Options();
+                opts.inSampleSize=4;
+                icon=android.graphics.BitmapFactory.decodeStream(in,null,opts);
+            }catch(java.io.IOException ex){android.util.Log.e("P5R","Settings icon",ex);}
+        }
 
         private float[] groupHandle(int group) {
             float sx=0, sy=0; int count=0;
@@ -654,6 +692,13 @@ public final class ControlsEditor extends Activity {
             p.setColor(0x3affffff);c.drawLine(w/2,0,w/2,h,p);c.drawLine(0,h/2,w,h/2,p);
             for(int g=1;g<=2;g++){float[] hnd=groupHandle(g);if(hnd==null)continue;p.setColor(0x66ffffff);p.setStrokeWidth(dp(1));for(TouchDeck.Key k:deck.keys)if(k.group==g)c.drawLine(hnd[0]*w,hnd[1]*h,k.x*w,k.y*h,p);if(selectedGroup==g){p.setColor(Color.WHITE);c.drawCircle(hnd[0]*w,hnd[1]*h,dp(14),p);p.setColor(Color.BLACK);c.drawCircle(hnd[0]*w,hnd[1]*h,dp(12),p);}p.setColor(P5Theme.P5_RED);c.drawCircle(hnd[0]*w,hnd[1]*h,dp(9),p);p.setColor(Color.WHITE);c.drawLine(hnd[0]*w-dp(5),hnd[1]*h,hnd[0]*w+dp(5),hnd[1]*h,p);c.drawLine(hnd[0]*w,hnd[1]*h-dp(5),hnd[0]*w,hnd[1]*h+dp(5),p);}
             for(int i=0;i<deck.keys.size();i++){TouchDeck.Key k=deck.keys.get(i);art.draw(c,k,k.x*w,k.y*h,radiusPx(k),globalOpacity,i==selected||selectedGroup>0&&k.group==selectedGroup);}
+            float gx=gear.x*w,gy=gear.y*h,gr=radiusPx(gear);
+            p.setStyle(Paint.Style.FILL);
+            if(selected==GEAR){p.setColor(P5Theme.P5_RED);c.drawCircle(gx,gy,gr,p);}
+            p.setAlpha(Math.max(55,gear.alpha*255/100));
+            p.setFilterBitmap(true);
+            if(icon!=null)c.drawBitmap(icon,null,new RectF(gx-gr,gy-gr,gx+gr,gy+gr),p);
+            p.setAlpha(255);
         }
 
         @Override public boolean onTouchEvent(MotionEvent e) {
@@ -666,6 +711,7 @@ public final class ControlsEditor extends Activity {
                     float d=k.source==4?Math.max(Math.abs(x-k.x*w)/half,Math.abs(y-k.y*h)/r):(float)(Math.hypot(x-k.x*w,y-k.y*h)/r);
                     if(d<1.15f&&d<best){best=d;drag=i;}
                 }
+                if(Math.hypot(x-gear.x*w,y-gear.y*h)<radiusPx(gear)){drag=GEAR;groupDrag=false;}
                 selectedGroup=groupDrag?drag:0;
                 selected=groupDrag?-1:drag;
                 refreshSelected();
@@ -674,7 +720,7 @@ public final class ControlsEditor extends Activity {
             if(e.getActionMasked()==MotionEvent.ACTION_MOVE&&drag>=0){
                 float dx=(x-lastX)/w,dy=(y-lastY)/h;
                 if(groupDrag)moveTogether(drag,dx,dy);
-                else moveKey(deck.keys.get(drag),dx,dy);
+                else moveKey(keyAt(drag),dx,dy);
                 lastX=x;lastY=y;dirty=true;syncBars();invalidate();return true;
             }
             if(e.getActionMasked()==MotionEvent.ACTION_UP||e.getActionMasked()==MotionEvent.ACTION_CANCEL){drag=-1;groupDrag=false;placeTools();return true;}

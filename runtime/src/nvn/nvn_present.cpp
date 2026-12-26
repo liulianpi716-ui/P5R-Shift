@@ -464,9 +464,17 @@ bool present_pass_record(VkCommandBuffer cb, GpuImage& src, const int32_t* crop,
         uint64_t now = plat::monotonic_ns();
         frames++;
         if (now - t0 >= 1'000'000'000ull) fps = uint32_t((frames * 1'000'000'000ull + (now - t0) / 2) / (now - t0)), frames = 0, t0 = now;
-        uint32_t v = std::min<uint32_t>(fps, 99);
-        uint32_t label = (plat::kGlyphDigit0 + v / 10) | (plat::kGlyphDigit0 + v % 10) << 5;
-        shapes[count++] = {0.20f, 0.05f, 0.035f, 0.0f, label};
+        if (fps >= 100) {
+            if (count + 2 <= capacity) {
+                shapes[count++] = {0.20f - 0.9f * 0.035f * float(th) / float(tw), 0.05f, 0.035f, 0.0f, plat::kGlyphDigit0 + fps / 100};
+                uint32_t v = fps % 100;
+                shapes[count++] = {0.20f, 0.05f, 0.035f, 0.0f, (plat::kGlyphDigit0 + v / 10) | (plat::kGlyphDigit0 + v % 10) << 5};
+            }
+        } else if (count < capacity) {
+            uint32_t v = fps;
+            uint32_t label = (plat::kGlyphDigit0 + v / 10) | (plat::kGlyphDigit0 + v % 10) << 5;
+            shapes[count++] = {0.20f, 0.05f, 0.035f, 0.0f, label};
+        }
     }
     const char* frame_id_env = std::getenv("NX_DEBUG_FRAME_ID");
     if (frame_id_env && frame_id_env[0] == '1' && count + 2 <= capacity) {
