@@ -132,9 +132,13 @@ void start_memory_guard() {
             if (f > peak) peak = f;
             const uint32_t scene = scene_epoch.load(std::memory_order_relaxed);
             const bool changed = scene != last_scene;
-            if (changed || follow_up) {
-                const uint64_t avail = kb_field("/proc/meminfo", "MemAvailable:");
-                const bool pressure = (avail && avail < low_kib) || f >= limit * 4 / 5;
+            // Reuse the periodic system sample even without a scene change.
+            const bool periodic = (ticks + 1) % 12 == 0;
+            const bool high_rss = f >= limit * 4 / 5;
+            uint64_t avail = 0;
+            if (changed || follow_up || periodic || (high_rss && ticks >= next_trim)) {
+                avail = kb_field("/proc/meminfo", "MemAvailable:");
+                const bool pressure = (avail && avail < low_kib) || high_rss;
                 const bool request = pressure && ticks >= next_trim;
                 if (request) {
                     trim_pending.store(true, std::memory_order_relaxed);
@@ -157,7 +161,7 @@ void start_memory_guard() {
                     (unsigned long long)(kb_field("/proc/self/status", "RssAnon:") >> 10),
                     (unsigned long long)(kb_field("/proc/self/status", "RssFile:") >> 10),
                     (unsigned long long)(kb_field("/proc/self/status", "VmSwap:") >> 10),
-                    (unsigned long long)(kb_field("/proc/meminfo", "MemAvailable:") >> 10),
+                    (unsigned long long)(avail >> 10),
                     (unsigned long long)(kb_field("/proc/meminfo", "SwapFree:") >> 10));
             }
             if (f > limit) {

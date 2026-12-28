@@ -59,6 +59,8 @@ namespace nx::nvn {
 void pipeline_cache_save();
 #ifdef NX_P5R
 namespace replay { extern std::atomic<bool> refresh_lod; }
+extern std::atomic<bool> refresh_enhancements;
+void draw_refresh_config();
 #endif
 }
 
@@ -935,7 +937,7 @@ void request_frame_rate(ANativeWindow* w) {
     float hz = e ? float(std::atof(e)) : 60.0f;
 #ifdef NX_P5R
     const char* cap = getenv("NX_FPS_CAP");
-    if (!e && cap && (std::atoi(cap) == 90 || std::atoi(cap) == 120)) hz = float(std::atoi(cap));
+    if (!e && cap && std::atoi(cap) == 120) hz = float(std::atoi(cap));
 #endif
     if (!w || hz <= 0) return;
     if (!set && !set_always) return nx::log("android: no ANativeWindow_setFrameRate (Android 10 or older): the panel's own rate");
@@ -1076,6 +1078,19 @@ void show_toast_ui(JNIEnv* env, jobject activity, const std::string& msg) {
     if (env->ExceptionCheck()) env->ExceptionClear();
 }
 
+std::mutex keyboard_mutex;
+std::function<void(std::u16string)> keyboard_finish;
+std::function<void()> keyboard_open;
+
+void finish_keyboard(std::u16string text) {
+    std::function<void(std::u16string)> finish;
+    {
+        std::lock_guard lk(keyboard_mutex);
+        finish.swap(keyboard_finish);
+    }
+    if (finish) finish(std::move(text));
+}
+
 int on_ui_request(int fd, int, void*) {
     bool do_immersive = false;
     bool do_toast = false;
@@ -1085,6 +1100,14 @@ int on_ui_request(int fd, int, void*) {
     while ((n = read(fd, buf, sizeof buf)) > 0) {
         for (ssize_t i = 0; i < n; i++) {
             if (buf[i] >= 5 && buf[i] <= 105) overlay = buf[i] - 5;
+            else if (buf[i] == 106) {
+                std::function<void()> open;
+                {
+                    std::lock_guard lk(keyboard_mutex);
+                    open.swap(keyboard_open);
+                }
+                if (open) open();
+            }
             else if (buf[i] == 1) do_immersive = true;
             else if (buf[i] == 2) do_toast = true;
             else if (buf[i] == 3 || buf[i] == 4) capture = buf[i] == 3;
@@ -1126,6 +1149,37 @@ void request_immersive() {
 }  // namespace
 
 namespace nx::plat {
+bool show_keyboard(std::u16string title, std::u16string initial, int min, int max,
+                   std::function<void(std::u16string)> finish) {
+    std::lock_guard lk(keyboard_mutex);
+    if (keyboard_finish || g_ui_pipe[1] < 0) return false;
+    keyboard_finish = std::move(finish);
+    keyboard_open = [title = std::move(title), initial = std::move(initial), min, max] {
+        if (!g_activity) return finish_keyboard({});
+        auto* env = g_activity->env;
+        auto obj = g_activity->clazz;
+        auto cls = env->GetObjectClass(obj);
+        auto method = env->GetMethodID(cls, "showGameKeyboard", "(Ljava/lang/String;Ljava/lang/String;II)V");
+        if (method) {
+            auto label = env->NewString(reinterpret_cast<const jchar*>(title.data()), title.size());
+            auto value = env->NewString(reinterpret_cast<const jchar*>(initial.data()), initial.size());
+            env->CallVoidMethod(obj, method, label, value, jint(min), jint(max));
+            env->DeleteLocalRef(label);
+            env->DeleteLocalRef(value);
+        }
+        env->DeleteLocalRef(cls);
+        if (env->ExceptionCheck()) {
+            env->ExceptionClear();
+            finish_keyboard({});
+        }
+    };
+    char c = 106;
+    if (write(g_ui_pipe[1], &c, 1) == 1) return true;
+    keyboard_open = {};
+    keyboard_finish = {};
+    return false;
+}
+
 void report_overlay_alpha(int percent) {
     static int previous = -1;
     if (percent == previous || g_ui_pipe[1] < 0) return;
@@ -1149,6 +1203,13 @@ void show_toast(const char* msg) {
 }
 }  // namespace nx::plat
 
+extern "C" JNIEXPORT void JNICALL
+Java_io_github_p5rrecomp_GameActivity_finishGameKeyboard(JNIEnv* env, jclass, jstring value) {
+    std::u16string text(value ? env->GetStringLength(value) : 0, 0);
+    if (!text.empty()) env->GetStringRegion(value, 0, text.size(), reinterpret_cast<jchar*>(text.data()));
+    finish_keyboard(std::move(text));
+}
+
 // Frames presented so far, for the launcher's FPS counter (GameActivity.nativeFrames, in the game's own process).
 extern "C" JNIEXPORT jlong JNICALL Java_io_github_belmantegu_wonderrecomp_GameActivity_nativeFrames(JNIEnv*, jclass) {
     return jlong(nx::g_frame.load());
@@ -1164,10 +1225,17 @@ Java_io_github_p5rrecomp_PauseActivity_updateRuntimeOption(JNIEnv* env, jclass, 
         if (value_chars) env->ReleaseStringUTFChars(value, value_chars);
         return;
     }
-    if (std::strncmp(key_chars, "NX_", 3) == 0) setenv(key_chars, value_chars, 1);
+    if (!std::strcmp(key_chars, "NX_MAX_ANISO") && !std::strcmp(value_chars, "auto"))
+        unsetenv(key_chars);
+    else if (std::strncmp(key_chars, "NX_", 3) == 0) setenv(key_chars, value_chars, 1);
 #ifdef NX_P5R
-    if (std::strcmp(key_chars, "NX_LOD_BIAS") == 0)
+    if (!std::strcmp(key_chars, "NX_LOD_BIAS") || !std::strcmp(key_chars, "NX_MAX_ANISO"))
         nx::nvn::replay::refresh_lod.store(true, std::memory_order_release);
+    if (!std::strcmp(key_chars, "NX_SHADOWS") || !std::strcmp(key_chars, "NX_DISABLE_BLOOM"))
+        nx::nvn::draw_refresh_config();
+    if (!std::strcmp(key_chars, "NX_FXAA") || !std::strcmp(key_chars, "NX_COLOR_PROFILE") ||
+        !std::strcmp(key_chars, "NX_FSR_SHARP"))
+        nx::nvn::refresh_enhancements.store(true, std::memory_order_release);
     if (std::strcmp(key_chars, "NX_LOD_BIAS") == 0 || std::strcmp(key_chars, "NX_FPS_CAP") == 0)
         nx::log("android: runtime %s=%s", key_chars, value_chars);
 #endif
@@ -1819,6 +1887,12 @@ extern "C" void android_main(android_app* app) {
             auto eq = line.find('=');
             if (line.rfind("NX_", 0) == 0 && eq != std::string::npos) {
                 const std::string key = line.substr(0, eq);
+                // P5R GameActivity already installed the normalized values before starting this thread.
+                if (!std::strcmp(nx::game::kInfo.id, "p5r") &&
+                    (key == "NX_TOUCH_SHOW" || key == "NX_TOUCH_HIDE" || key == "NX_TOUCH_OPACITY" ||
+                     key == "NX_TOUCH_LAYOUT" || key == "NX_DECK_ID" || key == "NX_P5R_PAD_STYLE" ||
+                     key == "NX_TOUCH_SIZE" || key == "NX_TOUCH_IDLE_DIM" || key == "NX_TOUCH_MIRROR"))
+                    continue;
                 const std::string value = line.substr(eq + 1);
                 // Launcher and NativeActivity share a process: update NX_* keys from config.txt across launches.
                 setenv(key.c_str(), value.c_str(), 1);

@@ -18,6 +18,7 @@ enum Glyph : uint32_t {
 constexpr uint32_t touch_label(Glyph first, Glyph second = kGlyphNone) { return first | uint32_t(second) << 5; }
 
 // The game's layout (count 0: the game handles touch its own way).
+void refresh_touch_layout();
 const TouchButton* touch_buttons(size_t& count);
 #ifdef NX_P5R
 extern "C" const uint8_t p5r_control_masks[9][8192];
@@ -50,6 +51,9 @@ struct StickZone {
         return x*1000>=left && x*1000<=right && y*1000>=top && y*1000<=bottom;
     }
 };
+void set_touch_action_masks(unsigned eye, unsigned run, unsigned assist);
+uint64_t touch_action_button(unsigned action);
+bool stick_only_layout();
 const StickZone& stick_zone();
 bool touch_stick_side(float x);  // x (0..1 across the screen) is on the stick's half
 // What the left stick pushed nearly all the way also holds (Wonder: Y, dash), or 0.

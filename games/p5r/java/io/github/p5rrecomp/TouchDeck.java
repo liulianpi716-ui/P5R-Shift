@@ -13,6 +13,8 @@ final class TouchDeck {
     static final String[] KEYS = (String.join(" ", PadStyle.KEYBOARD) +
             " 0 5 6 7 8 9 O P U Y F1 F2 F3 F4 F5 F6 F7 F8 F9 F10 F11 F12 PrtSc Scroll Pause Ins Home PgUp Del End PgDn Back Caps Num N/ N* N- N+ NEnter N. N0 N1 N2 N3 N4 N5 N6 N7 N8 N9 Win Menu RCtrl RShift RAlt RWin - = [ ] \\ ; ' Grave , . /").split(" ");
 
+    static final String TOUCH = "touch";
+    private static final String TOUCH_NAME = "触屏样式（实验性）";
     String id;
     String name;
     String base;
@@ -52,6 +54,12 @@ final class TouchDeck {
     }
 
     static TouchDeck preset(String base, boolean mirror) {
+        if (TOUCH.equals(base)) {
+            TouchDeck deck = new TouchDeck(TOUCH, TOUCH_NAME, "xbox");
+            deck.keys.add(new Key(1, 14, mirror ? 1f-.10879768f : .10879768f, .75627315f, .112f, 100, 0));
+            deck.zone = new int[]{mirror ? 550 : 0, 250, mirror ? 1000 : 450, 1000, 0, 0, 112};
+            return deck;
+        }
         checkBase(base);
         int source = indexOf(PadStyle.VALUES, base);
         TouchDeck deck = new TouchDeck(base, PadStyle.LABELS[source], base);
@@ -108,7 +116,7 @@ final class TouchDeck {
             if (group != 0 && !grouped.add(source + ":" + code)) throw new IllegalArgumentException("duplicate group key");
             deck.keys.add(new Key(source, code, x, y, r, alpha, group));
         }
-        if (deck.keys.size() == 1 && deck.keys.get(0).source < 4 && deck.keys.get(0).code == 14)
+        if (!TOUCH.equals(id) && deck.keys.size() == 1 && deck.keys.get(0).source < 4 && deck.keys.get(0).code == 14)
             throw new IllegalArgumentException("stick-only layout");
         return deck;
     }
@@ -121,6 +129,7 @@ final class TouchDeck {
         if (packed == null && target.equals(active)) packed = c.get("NX_TOUCH_LAYOUT");
         String name = displayName(c, target);
         if (packed != null && (packed.startsWith("v6|") || packed.startsWith("v7|"))) return parse(target, name, packed);
+        if (TOUCH.equals(target)) return preset(TOUCH, "1".equals(c.get("NX_TOUCH_MIRROR")));
         String base = isPreset(target) ? target : PadStyle.current(c);
         TouchDeck deck = preset(base, "1".equals(c.get("NX_TOUCH_MIRROR")));
         deck.id = target;
@@ -129,13 +138,52 @@ final class TouchDeck {
         return deck;
     }
 
+    static Map<String,String> testPad(Map<String,String> saved) {
+        Map<String,String> c = new java.util.HashMap<>(saved);
+        preset("xbox", false).save(c);
+        c.put("NX_TOUCH_SHOW","1");
+        setHidden(c,false);
+        c.put("NX_TOUCH_OPACITY","100");
+        c.put("NX_TOUCH_SIZE","100");
+        c.put("NX_TOUCH_IDLE_DIM","0");
+        c.put("NX_TOUCH_MIRROR","0");
+        return c;
+    }
+
+    static void normalizeVisibility(Map<String,String> c) {
+        // Older builds could synthesize HIDE=1 from zero opacity or a legacy SHOW value.
+        // Recover once unless the player selected hide in a fixed build.
+        c.put("NX_TOUCH_SHOW", "0".equals(c.get("NX_TOUCH_SHOW")) ? "0" : "1");
+        setHidden(c, "1".equals(c.get("NX_TOUCH_HIDE_CONFIRMED")) && "1".equals(c.get("NX_TOUCH_HIDE")));
+        if ("0".equals(c.get("NX_TOUCH_OPACITY"))) c.put("NX_TOUCH_OPACITY", "100");
+    }
+
+    static void setHidden(Map<String,String> c, boolean hidden) {
+        c.put("NX_TOUCH_HIDE", hidden ? "1" : "0");
+        if (hidden) c.put("NX_TOUCH_HIDE_CONFIRMED", "1");
+        else c.remove("NX_TOUCH_HIDE_CONFIRMED");
+    }
+
     static String active(Map<String,String> c) {
         String id = c.get("NX_DECK_ID");
         return validId(id) ? id : PadStyle.current(c);
     }
 
+    static boolean androidPad(Map<String,String> c) {
+        String id = active(c);
+        if (!"switch".equals(id) && !"xbox".equals(id)) return false;
+        String packed = c.get("NX_TOUCH_LAYOUT");
+        if (packed == null || !(packed.startsWith("v6|") || packed.startsWith("v7|"))) return true;
+        try {
+            for (Key k : parse(id,id,packed).keys)
+                if (!id.equals(PadStyle.VALUES[k.source])) return false;
+            return true;
+        } catch (IllegalArgumentException invalid) { return false; }
+    }
+
     static List<String> ids(Map<String,String> c) {
         ArrayList<String> ids = new ArrayList<>();
+        ids.add(TOUCH);
         for (String base : PadStyle.VALUES) ids.add(base);
         for (String key : c.keySet()) {
             String prefix = "NX_DECK_NAME_user_";
@@ -160,14 +208,23 @@ final class TouchDeck {
                 Base64.getUrlEncoder().withoutPadding().encodeToString(name.getBytes(StandardCharsets.UTF_8)));
     }
 
+    void delete(Map<String,String> c) {
+        if (!custom()) throw new IllegalArgumentException("Built-in layout");
+        if (id.equals(active(c))) load(c, base).save(c);
+        c.remove("NX_DECK_NAME_" + id);
+        c.remove("NX_TOUCH_LAYOUT_" + id);
+        c.remove("NX_CAMERA_WHEEL_" + id);
+    }
+
     void duplicate(String title) {
         name = validateName(title);
         id = "user_" + UUID.randomUUID();
     }
 
     void reset(boolean mirror) {
-        keys = preset(base, mirror).keys;
-        zone = null;
+        TouchDeck defaults = preset(TOUCH.equals(id) ? TOUCH : base, mirror);
+        keys = defaults.keys;
+        zone = defaults.zone;
     }
 
     boolean custom() { return id.startsWith("user_"); }
@@ -244,10 +301,11 @@ final class TouchDeck {
     private static boolean isPreset(String id) { return indexOf(PadStyle.VALUES, id) >= 0; }
     private static void checkId(String id) { if (!validId(id)) throw new IllegalArgumentException("invalid deck id"); }
     static boolean validId(String id) {
-        return id != null && (isPreset(id) || id.matches("user_[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}"));
+        return id != null && (TOUCH.equals(id) || isPreset(id) || id.matches("user_[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}"));
     }
 
     static String displayName(Map<String,String> c, String id) {
+        if (TOUCH.equals(id)) return TOUCH_NAME;
         if (isPreset(id)) return PadStyle.LABELS[indexOf(PadStyle.VALUES, id)];
         String encoded = c.get("NX_DECK_NAME_" + id);
         if (encoded == null) return "Custom";

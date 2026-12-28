@@ -567,6 +567,7 @@ final class P5Views {
         private String[] labels;
         private int selected = 0;
         private final boolean offOnToggle;
+        boolean flipOnReselect = true;
         private boolean controllerFocused = false;
         private OnPickListener listener;
         private final Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG);
@@ -639,7 +640,7 @@ final class P5Views {
                         P5Feedback.tick(getContext());
                         invalidate();
                         if (listener != null) listener.onPick(idx);
-                    } else if (labels.length == 2) {
+                    } else if (labels.length == 2 && flipOnReselect) {
                         // Tapping the already-active side of a 2-option toggle flips it cleanly
                         selected = 1 - selected;
                         P5Feedback.tick(getContext());
@@ -1447,7 +1448,7 @@ final class P5Views {
         void onPick(int index);
     }
 
-    private static void styleDialogWindow(Dialog dlg) {
+    static void styleDialogWindow(Dialog dlg) {
         Window win = dlg.getWindow();
         if (win != null) {
             win.setBackgroundDrawable(new ColorDrawable(Color.TRANSPARENT));

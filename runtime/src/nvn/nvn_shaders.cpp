@@ -326,8 +326,7 @@ const ShaderInfo* shader_for_prewarm(const std::string& hash) {
     std::string dir = plat::data_root() + "/spirv/";
     std::string bytes;
     if (!read_whole(dir + hash + ".spv", bytes) || bytes.size() % 4 || bytes.empty()) {
-        std::lock_guard lk(k.lock);
-        k.by_hash.emplace(hash, nullptr);
+        // A speculative prewarm failure must not prevent a demand read or silence its diagnostics.
         return nullptr;
     }
     std::vector<uint32_t> words(bytes.size() / 4);
@@ -336,8 +335,6 @@ const ShaderInfo* shader_for_prewarm(const std::string& hash) {
     info->hash = hash;
     std::string error;
     if (!reflect_spirv(words.data(), words.size(), info->refl, &error)) {
-        std::lock_guard lk(k.lock);
-        k.by_hash.emplace(hash, nullptr);
         return nullptr;
     }
     info->stage = info->refl.stage;
@@ -348,8 +345,6 @@ const ShaderInfo* shader_for_prewarm(const std::string& hash) {
     if (has_res) {
         std::vector<HarnessResource> list;
         if (!parse_harness_resources(res_str, list) || !apply_harness(info->refl, list)) {
-            std::lock_guard lk(k.lock);
-            k.by_hash.emplace(hash, nullptr);
             return nullptr;
         }
     }

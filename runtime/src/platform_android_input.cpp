@@ -160,7 +160,7 @@ bool g_touch_mouse_has_baseline = false;
 float g_touch_mouse_down_x = 0.0f, g_touch_mouse_down_y = 0.0f;
 uint64_t g_touch_mouse_down_ns = 0;
 bool g_touch_mouse_dragged = false;
-enum Stick : uint8_t { kNoStick, kLeftStick, kRightStick, kPendingStick };
+enum Stick : uint8_t { kNoStick, kLeftStick, kRightStick, kPendingStick, kPendingCamera };
 struct Touch {
     int32_t id;
     float x0, y0, x, y;
@@ -283,14 +283,8 @@ bool known_gamepad_key(int32_t k) {
 }
 
 float stick_sens() {
-    static const float s = [] {
-        const char* e = std::getenv("NX_STICK_SENSITIVITY");
-        int v = e ? std::atoi(e) : 100;
-        if (v < 25) v = 25;
-        if (v > 300) v = 300;
-        return float(v) / 100.0f;
-    }();
-    return s;
+    const char* e = std::getenv("NX_STICK_SENSITIVITY");
+    return float(std::clamp(e ? std::atoi(e) : 100, 25, 300)) / 100.0f;
 }
 
 // NX_CAMERA_MODE (config.txt, the launcher's "Camera Control Mode"): how a touch on the right turns the camera.
@@ -317,24 +311,27 @@ float stick_sens() {
 // at all -- only how many pixels the finger moved and how many degrees that is worth.
 enum class CameraMode : uint8_t { kFloat, kFixed, kDirect };
 CameraMode camera_mode() {
-    static const CameraMode m = [] {
-        const char* e = std::getenv("NX_CAMERA_MODE");
-        if (e && std::strcmp(e, "direct") == 0) return CameraMode::kDirect;
-        if (e && std::strcmp(e, "fixed") == 0) return CameraMode::kFixed;
-        return CameraMode::kFloat;
-    }();
-    return m;
+    const char* e = std::getenv("NX_CAMERA_MODE");
+    if (e && std::strcmp(e, "direct") == 0) return CameraMode::kDirect;
+    if (e && std::strcmp(e, "fixed") == 0) return CameraMode::kFixed;
+    return CameraMode::kFloat;
 }
 bool direct_mode() { return camera_mode() == CameraMode::kDirect; }
 
+bool wheel_mode() {
+#ifdef NX_P5R
+    const char* mode = std::getenv("NX_CAMERA_MODE");
+    return mode && (!std::strcmp(mode, "float") || !std::strcmp(mode, "fixed"));
+#else
+    return false;
+#endif
+}
+
 bool touch_mouse_mode() {
-    static const bool enabled = [] {
-        const char* mode = std::getenv("NX_CAMERA_MODE");
-        const char* legacy = std::getenv("NX_TOUCH_MOUSE");
-        return (mode && (std::strcmp(mode, "touch") == 0 || std::strcmp(mode, "swipe") == 0))
-                || (legacy && std::strcmp(legacy, "1") == 0);
-    }();
-    return enabled;
+    const char* mode = std::getenv("NX_CAMERA_MODE");
+    const char* legacy = std::getenv("NX_TOUCH_MOUSE");
+    return (mode && (!std::strcmp(mode, "touch") || !std::strcmp(mode, "swipe")))
+            || (legacy && !std::strcmp(legacy, "1"));
 }
 
 void set_touch_mouse_position(float x, float y) {
@@ -390,14 +387,8 @@ constexpr float kFixedCamX = 0.80f, kFixedCamY = 0.50f, kFixedCamR = 0.22f;
 
 // The wheel's sensitivity (fixed and floating alike): NX_CAMERA_SENSITIVITY, percent.
 float wheel_sens() {
-    static const float s = [] {
-        const char* e = std::getenv("NX_CAMERA_SENSITIVITY");
-        int v = e ? std::atoi(e) : 100;
-        if (v < 25) v = 25;
-        if (v > 300) v = 300;
-        return float(v) / 100.0f;
-    }();
-    return s;
+    const char* e = std::getenv("NX_CAMERA_SENSITIVITY");
+    return float(std::clamp(e ? std::atoi(e) : 100, 25, 300)) / 100.0f;
 }
 
 uint64_t key_to_button_default(int32_t k, int profile = -1) {
@@ -784,7 +775,8 @@ int32_t on_input(android_app*, AInputEvent* e) {
         float v = e ? float(std::atof(e)) / 100.0f : 0.65f;
         return std::clamp(v, 0.30f, 0.95f);
     }();
-    if (touch_mouse_mode()) {
+    const bool wheel = wheel_mode();
+    if (wheel || touch_mouse_mode()) {
         const uint32_t trace = g_touch_mouse_trace_count.fetch_add(1, std::memory_order_relaxed);
         if (trace < 64) {
             const size_t count = AMotionEvent_getPointerCount(e);
@@ -838,6 +830,9 @@ int32_t on_input(android_app*, AInputEvent* e) {
             } else if (!g_touch_mouse_ui_open.load(std::memory_order_relaxed) && x / g_w < (1.0f - look_from)) {
                 g_touches.push_back({id, x, y, x, y, kLeftStick, 0, now});
 #endif
+            } else if (wheel) {
+                // Keep the original contact for click detection. A drag never feeds mouse motion.
+                g_touches.push_back({id, x, y, x, y, kPendingCamera, 0, now});
             } else if (g_touch_mouse_finger < 0) {
                 g_touch_mouse_finger = id;
                 g_touch_mouse_down_x = x;
@@ -863,6 +858,12 @@ int32_t on_input(android_app*, AInputEvent* e) {
                 }
                 for (auto& t : g_touches) {
 #ifdef NX_P5R
+                    if (t.id == id && t.stick == kPendingCamera &&
+                        std::hypot(x - t.x0, y - t.y0) > stick_slop()) {
+                        const bool occupied = std::any_of(g_touches.begin(), g_touches.end(),
+                            [](const Touch& other) { return other.stick == kRightStick; });
+                        t.stick = !occupied && t.x0 >= g_w * (1.f - look_from) ? kRightStick : kNoStick;
+                    }
                     if (t.id == id && t.stick == kPendingStick &&
                         std::hypot(x - t.x0, y - t.y0) > stick_slop()) {
                         t.stick = kLeftStick;
@@ -873,7 +874,7 @@ int32_t on_input(android_app*, AInputEvent* e) {
                         }
                     }
 #endif
-                    if (t.id == id && t.stick == kLeftStick) {
+                    if (t.id == id && (t.stick == kLeftStick || t.stick == kRightStick)) {
                         t.x = x;
                         t.y = y;
                         touch_stick_prompt(t);
@@ -896,7 +897,7 @@ int32_t on_input(android_app*, AInputEvent* e) {
             g_touches.erase(std::remove_if(g_touches.begin(), g_touches.end(), [&](const Touch& t) {
                 if (id >= 0 && t.id != id) return false;
 #ifdef NX_P5R
-                if (kind != AMOTION_EVENT_ACTION_CANCEL && t.stick == kPendingStick &&
+                if (kind != AMOTION_EVENT_ACTION_CANCEL && (t.stick == kPendingStick || t.stick == kPendingCamera) &&
                     now >= t.down_ns && now - t.down_ns <= 500'000'000ull &&
                     std::hypot(AMotionEvent_getX(e, index) - t.x0, AMotionEvent_getY(e, index) - t.y0) <= stick_slop()) {
                     g_touch_mouse_has_baseline = false;
@@ -947,7 +948,7 @@ int32_t on_input(android_app*, AInputEvent* e) {
         g_gamepad = false;
         size_t drawn = 0;
         touch_buttons(drawn);
-        if (drawn) {  // a drawn layout (touch_layout.cpp): its buttons first, the rest of the left half is the stick
+        if (drawn || stick_only_layout()) {  // a drawn layout (touch_layout.cpp): its buttons first, the rest of the left half is the stick
             const auto* control = touch_hit(x / g_w, y / g_h, g_w / g_h);
             uint64_t b = control ? control->button : 0;
             if (control) activate_touch(control->profile);
@@ -1095,6 +1096,63 @@ uint64_t take_keyboard_sample(uint64_t& edges, uint64_t* extra, uint64_t* taps) 
 }
 #endif
 
+#ifdef NX_P5R
+static uint64_t action_holds = 0;
+// Order matches TouchActions.NAMES from index 3, followed by zoom out.
+static constexpr uint64_t action_keys[] = {kUp, kDown, kLeft, kRight, kL, kR,
+    kA, kB, kX, kPlus, kR, kStickL, kMinus, kUp, kZL, kZR, kPlus,
+    kX, kA, kY, kB, kY, kUp, kA, kB, kL, kDown, kR, kPlus, kL, kDown};
+static uint64_t zoom_key, zoom_until;
+static std::atomic<unsigned> touch_page{0};
+void set_touch_page(unsigned page) {
+    touch_page.store(page, std::memory_order_relaxed);
+}
+extern "C" JNIEXPORT jint JNICALL
+Java_io_github_p5rrecomp_TouchActions_currentPage(JNIEnv*, jclass) {
+    return touch_page.load(std::memory_order_relaxed);
+}
+static uint64_t action_keys_down = 0;
+static std::atomic<bool> touch_field_camera{false};
+void set_touch_field_camera(bool active) {
+    touch_field_camera.store(active, std::memory_order_relaxed);
+}
+
+extern "C" JNIEXPORT void JNICALL
+Java_io_github_p5rrecomp_TouchActions_setAction(JNIEnv*, jclass, jint action, jboolean down) {
+    std::lock_guard lk(g_in);
+    if (action < 0 || action >= 3 + int(std::size(action_keys))) return;
+    if (down) {
+        // NX_TOUCH_HIDE suppresses rendering only, just like the native stick.
+        if (!stick_only_layout() || !touch_enabled()) return;
+        g_last_touch_ns = monotonic_ns();
+        activate_touch(touch_prompt_style());
+    }
+    if (action == 2) {
+        if (down) g_latched.push_back({touch_action_button(2), g_last_touch_ns + 80000000, nullptr});
+        return;
+    }
+    if (action >= 3) {
+        const uint64_t key = action_keys[action - 3];
+        if (action == 16 || action == 33) {
+            if (down && touch_field_camera.load(std::memory_order_relaxed)) {
+                zoom_key = key;
+                zoom_until = g_last_touch_ns + 80000000;
+            }
+            return;
+        }
+        if (down && (key & (kUp | kDown)) && touch_field_camera.load(std::memory_order_relaxed)) return;
+        if (down) {
+            action_keys_down |= key;
+            g_latched.push_back({key, g_last_touch_ns + kMinHoldNs, nullptr});
+        } else action_keys_down &= ~key;
+        return;
+    }
+    const uint64_t button = 1u << action;
+    if (down) action_holds |= button;
+    else action_holds &= ~button;
+}
+#endif
+
 void read_pad(PadState& p) {
     std::lock_guard lk(g_in);
     for (const auto& [id, state] : g_devices) {
@@ -1102,6 +1160,15 @@ void read_pad(PadState& p) {
         for (const auto& [key, button] : state.keys) p.buttons |= button;
     }
 #ifdef NX_P5R
+    // Filter only touch arrows, including quick taps. Physical pads retain their zoom keys.
+    uint64_t actions = action_keys_down;
+    if (touch_field_camera.load(std::memory_order_relaxed)) actions &= ~(kUp | kDown);
+    p.buttons |= actions;
+    if (zoom_until && monotonic_ns() < zoom_until && touch_field_camera.load(std::memory_order_relaxed))
+        p.buttons |= zoom_key;
+    else zoom_until = 0;
+    if (action_holds & 1) p.buttons |= touch_action_button(0);
+    if (action_holds & 2) p.buttons |= touch_action_button(1);
     bool moving_touch = false;
 #endif
     float radius = std::max(1.f, g_h * 0.12f);
@@ -1110,7 +1177,12 @@ void read_pad(PadState& p) {
     const uint64_t now = monotonic_ns();
     g_latched.erase(std::remove_if(g_latched.begin(), g_latched.end(), [&](const Latch& l) { return now >= l.until_ns; }),
                     g_latched.end());
-    for (const auto& l : g_latched) p.buttons |= l.button;
+    for (const auto& l : g_latched) {
+#ifdef NX_P5R
+        if (!l.control && (l.button & (kUp | kDown)) && touch_field_camera.load(std::memory_order_relaxed)) continue;
+#endif
+        p.buttons |= l.button;
+    }
     // NX_CAM_SELFTEST=<px>: a synthetic look finger, so the whole chain (touch -> stick -> game -> picture) can be
     // checked in a scripted run instead of by asking someone to swipe and describe what they felt. It is pushed into
     // g_touches exactly like a real ACTION_DOWN would leave it, then walked `px` pixels per frame, so everything below
@@ -1239,8 +1311,9 @@ void read_pad(PadState& p) {
                     constexpr float kDominance = 1.6f;
                     if (std::fabs(ux) > std::fabs(uy) * kDominance) uy = 0.0f;
                     else if (std::fabs(uy) > std::fabs(ux) * kDominance) ux = 0.0f;
-                    const float sx = ux * wheel_sens();
-                    const float sy = -uy * wheel_sens();
+                    const float gain = wheel_sens();
+                    const float sx = ux * gain;
+                    const float sy = -uy * gain;
                     p.rx = int32_t(std::clamp(sx, -1.f, 1.f) * kStickMax);
                     p.ry = int32_t(std::clamp(sy, -1.f, 1.f) * kStickMax);
                 }
@@ -1286,9 +1359,13 @@ void read_pad(PadState& p) {
         if (on) {
             if (p.lx <= -kDpadFromStick) p.buttons |= kLeft;
             if (p.lx >= kDpadFromStick) p.buttons |= kRight;
+#ifdef NX_P5R
+            const unsigned page = touch_page.load(std::memory_order_relaxed);
+#endif
             if (updown_on
 #ifdef NX_P5R
-                || (g_touch_mouse_ui_open.load(std::memory_order_relaxed) && touch_mouse_mode() && moving_touch)
+                || (moving_touch && page >= 17 && page <= 24)
+                || (g_touch_mouse_ui_open.load(std::memory_order_relaxed) && (touch_mouse_mode() || wheel_mode()) && moving_touch)
 #endif
             ) {
                 if (p.ly >= kDpadFromStick) p.buttons |= kUp, updown = true;
@@ -1420,25 +1497,85 @@ void read_pad(PadState& p) {
 void report_overlay_alpha(int percent);
 #ifdef NX_P5R
 static std::atomic<bool> copying_deck_background{false};
+static std::atomic<unsigned> overlay_frames{}, blit_frames{}, missing_pipeline{}, last_shapes{};
+void record_touch_frame(bool pass, bool pipeline, unsigned shapes) {
+    if (!pass) blit_frames.fetch_add(1, std::memory_order_relaxed);
+    else {
+        if (!pipeline) missing_pipeline.fetch_add(1, std::memory_order_relaxed);
+        last_shapes.store(shapes, std::memory_order_relaxed);
+        overlay_frames.fetch_add(1, std::memory_order_relaxed);
+    }
+}
+
+// Only the skin window consumes these quads. Input stays on the original deck.
+// Under g_in, send x/y/radius/alpha/slot/pressed only when a frame changes.
+static unsigned skin_mask;
+static float skin_frame[(128+2)*6];
+static int skin_size;
+static bool skin_dirty;
+
+extern "C" JNIEXPORT void JNICALL
+Java_io_github_p5rrecomp_SkinOverlay_enable(JNIEnv*, jclass, jint mask) {
+    std::lock_guard lk(g_in);
+    skin_mask = mask;
+    skin_size = 0;
+    skin_dirty = true;
+}
+
+extern "C" JNIEXPORT jint JNICALL
+Java_io_github_p5rrecomp_SkinOverlay_frame(JNIEnv* env, jclass, jfloatArray out) {
+    std::unique_lock lk(g_in, std::try_to_lock);
+    if (!lk || !skin_dirty || env->GetArrayLength(out) < skin_size) return -1;
+    if (skin_size) env->SetFloatArrayRegion(out, 0, skin_size, skin_frame);
+    skin_dirty = false;
+    return skin_size;
+}
 #endif
 
 size_t touch_overlay(OverlayShape* out, size_t max) {
+    std::lock_guard lk(g_in);
 #ifdef NX_P5R
+    const int previous = skin_size;
+    skin_size = 0;
+    struct Publish {
+        int old;
+        ~Publish() { if (old != skin_size) skin_dirty = true; }
+    } publish{previous};
     if (copying_deck_background.load(std::memory_order_relaxed)) return 0;
+    const unsigned mask = skin_mask && !stick_only_layout() && !keyboard_layout() ? skin_mask : 0;
+    auto skin = [&](int slot, float x, float y, float r, float alpha, bool down) {
+        if (!(mask & (1u << slot)) || skin_size + 6 > int(std::size(skin_frame))) return false;
+        const float quad[] = {x, y, r, alpha * .85f, float(slot), float(down)};
+        float* dst = skin_frame + skin_size;
+        if (std::memcmp(dst, quad, sizeof quad)) {
+            std::memcpy(dst, quad, sizeof quad);
+            skin_dirty = true;
+        }
+        skin_size += 6;
+        return true;
+    };
 #endif
     size_t n = 0, k = 0;
     const TouchButton* b = touch_buttons(n);
-    if (!n) { report_overlay_alpha(0); return 0; }
-    std::lock_guard lk(g_in);
+    if (!n && !stick_only_layout()) { report_overlay_alpha(0); return 0; }
     // Keep the virtual device available during physical input. A player may
     // be holding a touch button while operating a separate controller.
     if ((g_gamepad && std::strcmp(game::kInfo.id, "p5r")) || !touch_enabled() || touch_hidden()) {
         report_overlay_alpha(0);
         return 0;
     }
-    // Dimmed to a third while nobody touches the screen (cutscenes, videos), back at once on the next touch.
-    const bool idle = g_touches.empty() && monotonic_ns() - g_last_touch_ns > kTouchIdleNs;
-    const float shade = touch_opacity_scale() * (idle ? 0.35f : 1.0f);
+    // Start the 8 s grace period on the first visible frame, not at device boot.
+    const uint64_t now = monotonic_ns();
+    if (!g_last_touch_ns) g_last_touch_ns = now;
+    const char* dim = std::getenv("NX_TOUCH_IDLE_DIM");
+    const bool idle = (!dim || dim[0] != '0') &&
+#ifdef NX_P5R
+            !action_holds && !action_keys_down &&
+#endif
+            g_touches.empty() && now - g_last_touch_ns > kTouchIdleNs;
+    const float opacity = touch_opacity_scale();
+    // Keep idle controls at 35% absolute, never brighter than the selected opacity.
+    const float shade = idle ? std::min(opacity, 35.f / 85.f) : opacity;
     report_overlay_alpha(std::min(100, int(shade * 85 + 0.5f)));
     const Touch* stick = nullptr;
     const Touch* camera = nullptr;
@@ -1449,8 +1586,13 @@ size_t touch_overlay(OverlayShape* out, size_t max) {
         if (t.control) held[t.control-b]=true;
     }
     for (const auto& l : g_latched) if (l.control) held[l.control-b]=true;
-    for (size_t i = 0; i < n && k < max; i++)
+    for (size_t i = 0; i < n && k < max; i++) {
+#ifdef NX_P5R
+        if (mask && b[i].profile != Keycaps && (b[i].label & 63) < 16 &&
+            skin(b[i].label & 63, b[i].x, b[i].y, b[i].r, shade*b[i].opacity, held[i])) continue;
+#endif
         out[k++] = {b[i].x, b[i].y, b[i].r, std::min(1.0f, (held[i] ? 0.5f : 0.2f) * shade * b[i].opacity), b[i].label};
+    }
     // A stick under the thumb: its ring where the finger went down and the knob where it is now.
     auto draw_stick = [&](const Touch& t, float alphaScale = 1.0f, float restRadius = 0.12f) {
         if (k + 2 > max) return;
@@ -1460,6 +1602,25 @@ size_t touch_overlay(OverlayShape* out, size_t max) {
             dy *= r*1000.f/stick_zone().travel;
         }
         float len = std::hypot(dx, dy), s = len > r ? r / len : 1.f;
+        if (stick_only_layout() && t.stick == kLeftStick) {
+            // Keep this pair adjacent. The base reads the knob position for its direction arc.
+            const float alpha = std::min(1.f, shade * alphaScale);
+            out[k++] = {t.x0 / g_w, t.y0 / g_h, 1.6f*r, alpha, 30};
+            out[k++] = {(t.x0 + dx*s*g_h) / g_w, t.y0 / g_h + dy*s, .5f*r, alpha, 62};
+            return;
+        }
+#ifdef NX_P5R
+        if ((mask & (3u << 16)) && t.stick == kLeftStick) {
+            float x=t.x0/g_w, y=t.y0/g_h, alpha=shade*alphaScale;
+            if (!skin(16,x,y,r,alpha,stick!=nullptr))
+                out[k++] = {x,y,r,std::min(1.f,.14f*alpha)};
+            x += dx*s*g_h/g_w;
+            y += dy*s;
+            if (!skin(17,x,y,r*.055f/.12f,alpha,stick!=nullptr))
+                out[k++] = {x,y,r*.055f/.12f,std::min(1.f,.45f*alpha)};
+            return;
+        }
+#endif
         out[k++] = {t.x0 / g_w, t.y0 / g_h, r, std::min(1.0f, 0.14f * shade * alphaScale)};
         out[k++] = {(t.x0 / g_h + dx * s) * g_h / g_w, t.y0 / g_h + dy * s, 0.055f * r / 0.12f, std::min(1.0f, 0.45f * shade * alphaScale)};
     };
@@ -1468,6 +1629,10 @@ size_t touch_overlay(OverlayShape* out, size_t max) {
     static uint64_t lastActive = 0;
     float sx, sy, sr;
     touch_stick_rest(sx, sy, sr);
+#ifdef NX_P5R
+    const unsigned page = touch_page.load(std::memory_order_relaxed);
+    if (stick_only_layout() && (page == 1 || (page & 0x20000))) return k;
+#endif
     if (stick && show != 2) {
         if (show == 1) {
             lastStick = *stick;
@@ -1479,9 +1644,20 @@ size_t touch_overlay(OverlayShape* out, size_t max) {
         if (u < 1.f)
             draw_stick(lastStick, touch_stick_opacity() * (1.f-u*u*(3.f-2.f*u)), sr > 0 ? sr : kStickRing);
         else lastActive = 0;
+    } else if (show == 0 && (stick_only_layout()
+#ifdef NX_P5R
+               || (mask & (3u << 16))
+#endif
+               )) {
+        Touch rest{};
+        rest.stick = kLeftStick;
+        rest.x = rest.x0 = sx * g_w;
+        rest.y = rest.y0 = sy * g_h;
+        draw_stick(rest, touch_stick_opacity(), sr);
     } else if (show == 0 && k < max) {
         out[k++] = {sx, sy, sr, std::min(1.0f, 0.08f * shade * touch_stick_opacity())};
     }
+    if (stick_only_layout()) return k;
     // NX_CAMERA_MODE decides what the right side shows:
     //   float - the wheel and knob appear under the thumb while it drags.
     //   fixed - a wheel drawn at its resting place, and the knob inside it while dragging.
@@ -1498,6 +1674,28 @@ size_t touch_overlay(OverlayShape* out, size_t max) {
         return k;
     }
 #ifdef NX_P5R
+    if (wheel_mode()) {
+        if (camera_mode() == CameraMode::kFloat) {
+            if (camera) draw_stick(*camera);
+        } else {
+            // The knob follows the same relative displacement as RX/RY, even outside the ring.
+            const char* deck = std::getenv("NX_DECK_ID");
+            if (!deck || !*deck) deck = std::getenv("NX_P5R_PAD_STYLE");
+            const std::string key = std::string("NX_CAMERA_WHEEL_") + (deck ? deck : "xbox");
+            const char* value = std::getenv(key.c_str());
+            int x = 730, y = 500, r = 120, alpha = 100;
+            if (value) std::sscanf(value, "%d,%d,%d,%d", &x, &y, &r, &alpha);
+            float scale = std::clamp(alpha, 0, 100) / 100.f;
+            float radius = std::clamp(r, 15, 240) / 1000.f;
+            Touch knob{};
+            knob.x0 = std::clamp(x, 500, 1000) * g_w / 1000.f;
+            knob.y0 = std::clamp(y, 0, 1000) * g_h / 1000.f;
+            knob.x = knob.x0 + (camera ? (camera->x - camera->x0) * radius / .12f : 0);
+            knob.y = knob.y0 + (camera ? (camera->y - camera->y0) * radius / .12f : 0);
+            draw_stick(knob, scale, radius);
+        }
+        return k;
+    }
     if (keyboard_layout()) return k;
 #endif
     switch (camera_mode()) {
@@ -1576,8 +1774,7 @@ bool take_touch_mouse_click() {
     return pending != 0;
 }
 
-void reset_mouse() {
-    std::lock_guard lk(g_in);
+static void reset_mouse_locked() {
     stop_mouse();
 #ifdef NX_P5R
     // Android may take focus without delivering the final pointer up.
@@ -1592,6 +1789,39 @@ void reset_mouse() {
     g_touch_mouse_delta_y.store(0);
 #endif
 }
+
+void reset_mouse() {
+    std::lock_guard lk(g_in);
+    reset_mouse_locked();
+}
+
+#ifdef NX_P5R
+extern "C" JNIEXPORT jstring JNICALL
+Java_io_github_p5rrecomp_GameActivity_touchReport(JNIEnv* env, jclass) {
+    char line[480];
+    std::unique_lock lock(g_in, std::try_to_lock);
+    if (!lock) return env->NewStringUTF("input busy");
+    if (!overlay_frames.load() && !blit_frames.load()) return env->NewStringUTF("no present yet");
+    size_t n = 0, visible = 0;
+    const TouchButton* b = touch_buttons(n);
+    for (size_t i=0; i<n; ++i) if (b[i].opacity > 0 && b[i].r > 0) ++visible;
+    std::snprintf(line, sizeof line,
+        "native enabled=%d hidden=%d opacity=%d keys=%zu visibleKeys=%zu stickOnly=%d copy=%d skin=%d page=%x "
+        "passFrames=%u blitFrames=%u noPipelineFrames=%u lastShapes=%u",
+        touch_enabled(), touch_hidden(), int(touch_opacity_scale()*85+.5f), n, visible,
+        stick_only_layout(), copying_deck_background.load(), skin_mask!=0, touch_page.load(),
+        overlay_frames.load(), blit_frames.load(), missing_pipeline.load(), last_shapes.load());
+    return env->NewStringUTF(line);
+}
+
+extern "C" JNIEXPORT void JNICALL
+Java_io_github_p5rrecomp_PauseActivity_refreshTouchLayout(JNIEnv*, jclass) {
+    std::lock_guard lk(g_in);
+    reset_mouse_locked();
+    action_holds = action_keys_down = 0;
+    refresh_touch_layout();
+}
+#endif
 
 bool physical_mouse_active() { return g_mouse_active.load(); }
 
@@ -1642,6 +1872,10 @@ Java_io_github_p5rrecomp_GameActivity_nativeControllerRemoved(JNIEnv*, jclass, j
 #ifdef NX_P5R
 extern "C" JNIEXPORT void JNICALL
 Java_io_github_p5rrecomp_GameActivity_hideDeckForCopy(JNIEnv*, jclass, jboolean hide) {
+    if (!hide) {
+        std::lock_guard lk(nx::plat::g_in);
+        nx::plat::g_last_touch_ns = 0;
+    }
     nx::plat::copying_deck_background.store(hide, std::memory_order_relaxed);
 }
 

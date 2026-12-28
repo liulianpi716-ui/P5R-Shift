@@ -36,7 +36,6 @@ void svc_profile_report(uint64_t frames, int role);
 uint64_t display_period_ns();
 #ifdef NX_P5R
 extern thread_local bool p5r_high_rate;
-extern thread_local int p5r_high_rate_fps;
 #endif
 extern std::atomic<uint64_t> g_tick_calls, g_yield_calls, g_sleep_calls;
 }
@@ -663,7 +662,7 @@ void pace_present(int interval) {
     uint64_t period = uint64_t(interval) * display_period_ns();
 #ifdef NX_P5R
     // Change only the host frame limiter. Keep VI and the guest's 60 Hz interval units intact.
-    if (interval == 1 && p5r_high_rate) period = 1'000'000'000ull / uint64_t(p5r_high_rate_fps);
+    if (interval == 1 && p5r_high_rate) period = 1'000'000'000ull / 120;
 #endif
     if (unload_test && test_phase == 1) period = std::max<uint64_t>(period, 66'666'667ull);
     next = (next > now || now - next < period ? next : now) + period;

@@ -14,6 +14,7 @@
 #include <vector>
 
 #include "nvn_vk.h"
+#include <atomic>
 #include "nvn_mouse_cursor_icon.h"
 #include "platform.h"
 #include "touch_layout.h"
@@ -22,6 +23,7 @@ namespace nx::nvn {
 
 using namespace nx::vk;
 
+std::atomic<bool> refresh_enhancements{false};
 void sampler_refresh_config();   // nvn_sampler.cpp
 void draw_refresh_config();      // nvn_draw.cpp
 void pipeline_refresh_config();  // nvn_pipeline.cpp
@@ -182,7 +184,7 @@ float read_fsr_sharpness_env() {  // stops of sharpening: 0 the most, 2 none (FS
     return e ? std::max(0.0f, std::min(2.0f, float(std::atof(e)))) : 0.2f;
 }
 
-void refresh_present_config() {
+void read_enhancements() {
     g.cfg_fsr = read_fsr_env();
     g.cfg_cas = read_cas_env();
     g.cfg_fxaa = read_fxaa_env();
@@ -191,6 +193,10 @@ void refresh_present_config() {
     g.cfg_fsr_sharp = read_fsr_sharpness_env();
     g.fsr_logged = false;
     g.enhance_logged = false;
+}
+
+void refresh_present_config() {
+    read_enhancements();
     sampler_refresh_config();
     draw_refresh_config();
     pipeline_refresh_config();
@@ -356,6 +362,14 @@ bool make_pipeline(VkFormat format) {
 
 }  // namespace
 
+static void ensure_enhancements() {
+    if (g.render_pass) {
+        if (fsr_on() && !g.rcas) make_fsr();
+        if (cas_on() && !fxaa_on() && !g.cas) build_pipeline(g.render_pass, kCas, sizeof kCas, &g.cas);
+        if (fxaa_on() && !g.fxaa) build_pipeline(g.render_pass, kFxaa, sizeof kFxaa, &g.fxaa);
+    }
+}
+
 bool present_pass_wanted() {
     static const bool on = [] {
         const char* e = std::getenv("NX_PRESENT_PASS");
@@ -392,12 +406,7 @@ bool present_pass_targets(VkFormat format, const std::vector<VkImage>& images, V
         g.failed = true;
         return false;
     }
-    // Lazily build newly toggled enhancement pipelines when relaunching in the same process.
-    if (g.render_pass) {
-        if (fsr_on() && !g.rcas) make_fsr();
-        if (cas_on() && !fxaa_on() && !g.cas) build_pipeline(g.render_pass, kCas, sizeof kCas, &g.cas);
-        if (fxaa_on() && !g.fxaa) build_pipeline(g.render_pass, kFxaa, sizeof kFxaa, &g.fxaa);
-    }
+    ensure_enhancements();
     VkDevice d = vk_device();
     for (VkImage img : images) {
         VkImageViewCreateInfo vi{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
@@ -421,6 +430,11 @@ bool present_pass_record(VkCommandBuffer cb, GpuImage& src, const int32_t* crop,
     if (!g.pipeline || index >= g.framebuffers.size() || !src.view || src.levels != 1 || src.layers != 1 ||
         src.view_type != VK_IMAGE_VIEW_TYPE_2D || !(src.aspect & VK_IMAGE_ASPECT_COLOR_BIT))
         return false;
+    // Only the presentation thread may create pipelines or change the active configuration.
+    if (refresh_enhancements.load(std::memory_order_acquire) && refresh_enhancements.exchange(false)) {
+        read_enhancements();
+        ensure_enhancements();
+    }
     transition(cb, src, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
 
     Push p{};
@@ -455,6 +469,9 @@ bool present_pass_record(VkCommandBuffer cb, GpuImage& src, const int32_t* crop,
     constexpr size_t capacity = 144;
     plat::OverlayShape shapes[capacity];
     size_t count = plat::touch_overlay(shapes, capacity);
+#if defined(__ANDROID__) && defined(NX_P5R)
+    const auto control_count = count; // before FPS and debug digits
+#endif
     // NX_SHOW_FPS=1 (the launcher's FPS counter, off by default): presents over the last second, top left.
     // Read this live because PauseActivity can change the FPS monitor while the runtime is already running.
     const char* show_fps = std::getenv("NX_SHOW_FPS");
@@ -574,6 +591,9 @@ bool present_pass_record(VkCommandBuffer cb, GpuImage& src, const int32_t* crop,
     p_vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, g.layout, 0, 1, &set, 1, &dyn_off);
     p_vkCmdPushConstants(cb, g.layout, kPushStages, 0, sizeof p, &p);
     p_vkCmdDraw(cb, 3, 1, 0, 0);
+#if defined(__ANDROID__) && defined(NX_P5R)
+    plat::record_touch_frame(true, g.overlay != VK_NULL_HANDLE, unsigned(control_count));
+#endif
     if (count && g.overlay) {  // the touch controls: a quad per circle, blended over the picture (overlay.frag)
         p_vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, g.overlay);
         for (unsigned i=0; i<used; ++i) {

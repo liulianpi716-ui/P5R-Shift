@@ -89,7 +89,12 @@ bool vk_depth_clip_control();
 bool vk_indirect_count();  // VK_KHR_draw_indirect_count enabled (nvn_occlusion.cpp)
 bool vk_list_restart();  // VK_EXT_primitive_topology_list_restart enabled (nvn_draw.cpp)
 bool vk_dynamic_rendering();  // core 1.3 dynamic rendering; without it, render pass objects (nvn_renderpass.cpp)
-bool vk_omit_image_format_list();  // NX_IMAGE_FORMAT_LIST_GUARD: omit the list where the device cannot use it
+bool vk_omit_image_format_list();
+bool vk_mirror_clamp();
+uint32_t vk_bc_native_mask();
+const VkPhysicalDeviceLimits& vk_limits();
+void write_gpu_report(const VkPhysicalDeviceProperties& props, const std::vector<VkExtensionProperties>& extensions,
+                      const char* stage, VkResult result);
 // The core features the device was created with (all the GPU has): depthClamp, depthBiasClamp, depthBounds, ...
 const VkPhysicalDeviceFeatures& vk_features();
 struct DynamicStateCaps {
@@ -321,6 +326,9 @@ void frame_log(uint64_t frames);  // the mode's counters, with the timing log
 void image_allocation_record(GpuImage& image, uint64_t bytes);
 void image_allocation_release(GpuImage& image);
 void free_retired_images(uint64_t completed);
+void trim_gpu_cache(const char* reason);
+VkResult allocate_gpu_memory(const VkMemoryAllocateInfo& ai, VkDeviceMemory& out);
+uint64_t upload_capacity();
 // A GPU-written image of a destroyed texture with the same memory and shape (nvn_frames.cpp), or null.
 std::shared_ptr<GpuImage> reuse_image(const Texture& t);  // images of textures destroyed before submit `completed` + 1
 std::shared_ptr<GpuImage> take_free_image(const GpuImage& proto);

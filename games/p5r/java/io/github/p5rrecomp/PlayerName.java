@@ -22,9 +22,9 @@ final class PlayerName {
         return text.toString();
     }
 
-    byte[] encode(String text) {
-        if (text.isEmpty() || text.length()>8) return null;
-        byte[] data=new byte[16];
+    byte[] encode(String text,int bytes) {
+        if (text.isEmpty() || text.length()>bytes/2) return null;
+        byte[] data=new byte[bytes];
         for (int j=0;j<text.length();j++) {
             char ch=text.charAt(j);
             if (ch>=0xff01 && ch<=0xff5e) ch-=0xfee0;

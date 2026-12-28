@@ -120,6 +120,8 @@ bool take_touch_mouse_click();
 void mark_touch_mouse_ui_hit();
 bool touch_mouse_ui_cursor_active();
 void set_touch_mouse_ui_open(bool open);
+void set_touch_field_camera(bool active);
+void set_touch_page(unsigned page);
 void set_touch_mouse_cursor_allowed(bool allowed);
 // Player 1's vibration, 0 (off) .. 1 (strongest), whenever the game changes it; it holds until the next call.
 // Android: an external controller's motors, else the device's own; nothing elsewhere.
@@ -138,6 +140,9 @@ struct OverlayShape {
     uint32_t label = 0;  // touch_label(), or 31 for the PC mouse cursor sprite
 };
 size_t touch_overlay(OverlayShape* out, size_t max);
+#if defined(__ANDROID__) && defined(NX_P5R)
+void record_touch_frame(bool pass, bool pipeline, unsigned shapes);
+#endif
 // Performance hints (perf_hint.cpp; Android ADPF, nothing elsewhere): the calling thread takes part in making frames;
 // a frame's work took `ns`.
 void perf_hint_thread();

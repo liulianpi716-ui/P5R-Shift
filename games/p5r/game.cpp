@@ -25,6 +25,7 @@
 #include "touch_layout.h"
 #include "keyboard_actions.h"
 #include "keyboard_native_prompt.h"
+#include "fusion_help.h"
 #include "pad_descriptor_pool.h"
 
 #include <nx/game.h>
@@ -46,7 +47,6 @@ const game::Info game::kInfo = {"p5r", "Persona 5 Royal", 0x01005CA01580E000ull,
 
 // The interval setter and QueuePresentTexture run on the presenting guest thread.
 thread_local bool p5r_high_rate = false;
-thread_local int p5r_high_rate_fps = 120;
 static void key_refresh_ready(CPU& c);
 uint64_t system_read_begin(uint64_t buffer, uint64_t capacity);
 std::string system_read_end(uint64_t sequence);
@@ -310,6 +310,25 @@ static double rate(Trainer id) {
 // f73090 converts the current frame to seconds and tail-calls the task dispatcher.
 // Scale only that frame's input. Keep presentation, touch gain and timer reads unchanged.
 static uint64_t dispatch_fn;
+static std::atomic<int> guide_mode{0};
+static uint64_t panel_draw_fn;
+static void draw_field_panel(CPU& c) {
+    const int mode = guide_mode.load(std::memory_order_relaxed);
+    const uint64_t work = c.x[1];
+    if (!mode || !work || !(ld<uint8_t>(work + 0xb4) & 1)) {
+        call(c, panel_draw_fn);
+        return;
+    }
+    // Only override guide visibility during this draw. Script checks must see
+    // the original flags, and per-action availability checks still apply.
+    const uint16_t fade = ld<uint16_t>(work + 0x71c);
+    const uint16_t mask = ld<uint16_t>(work + 0x71e);
+    st<uint16_t>(work + 0x71c, mode == 2 ? 4 : 0);
+    st<uint16_t>(work + 0x71e, mode == 2 ? 0xffff : 0);
+    call(c, panel_draw_fn);
+    st<uint16_t>(work + 0x71c, fade);
+    st<uint16_t>(work + 0x71e, mask);
+}
 static void speed_dispatch(CPU& c) {
     if (c.x[30] == g_main_base + 0xfe76b4) {
         const double speed = rate(Speed);
@@ -398,18 +417,13 @@ int forced_fps() {
     return fps;
 }
 
-int requested_high_rate_cap() {
-    const int requested = env_int("NX_FPS_CAP", 30);
-    return requested == 90 || requested == 120 ? requested : 0;
-}
-
 bool high_rate_requested() {
     static const bool enabled = env_int("NX_P5R_AUTO_FPS", 1) != 0 && !forced_fps();
-    return enabled && requested_high_rate_cap() != 0;
+    return enabled && env_int("NX_FPS_CAP", 30) == 120;
 }
 
 int cap_fps() {
-    if (p5r_high_rate) return p5r_high_rate_fps;
+    if (p5r_high_rate) return 120;
     const int fps = env_int("NX_FPS_CAP", 30) >= 60 ? 60 : 30;
     return fps;
 }
@@ -562,12 +576,71 @@ bool name_is(uint64_t name, uint32_t len, const char* want) {
     return true;
 }
 
+#if defined(__ANDROID__) && defined(NX_P5R)
+// main+406dbc asks main+5bcd44 whether action 74 will start or stop RUSH.
+// It searches the battle controller's live effects for type 5 (main+651d9c).
+static bool battle_rush_active(uint64_t work) {
+    if (!assert_readable(work, 0x340)) return false;
+    const uint64_t controller = ld<uint64_t>(work + 0x338);
+    if (!assert_readable(controller, 0x30)) return false;
+    const uint64_t effects = ld<uint64_t>(controller + 0x28);
+    if (!assert_readable(effects, 8)) return false;
+    uint64_t node = ld<uint64_t>(effects);
+    for (int i = 0; node && i < 64; ++i) {
+        if (!assert_readable(node, 0x38)) break;
+        const uint64_t effect = ld<uint64_t>(node + 0x10);
+        if (assert_readable(effect, 12) && ld<uint32_t>(effect + 8) == 5) return true;
+        node = ld<uint64_t>(node + 0x30);
+    }
+    return false;
+}
+
+// KeyHelpMouseControl keeps disabled entries, including LB/RB in the casino.
+// Identify the command group by its members, but only offer optional shortcuts
+// with a live hit rectangle. The attack wheel itself isn't a key-help entry.
+static unsigned battle_touch_page(uint64_t w) {
+    constexpr unsigned battle = 0x200000;
+    if (!assert_readable(w,0x1b0)) return battle;
+    const uint64_t list = ld<uint64_t>(w+0x198), count = ld<uint64_t>(w+0x1a0);
+    if (!count || count > 32 || !assert_readable(list,count*16)) return battle;
+    bool commands = false, skills = false, target = false, ok = false, cancel = false;
+    unsigned flags = 0;
+    for (unsigned i=0; i<count; ++i) {
+        const uint64_t entry = ld<uint64_t>(list+i*16+8);
+        if (!assert_readable(entry,0x54)) continue;
+        const uint64_t text = ld<uint64_t>(entry+0x18);
+        const unsigned len = ld<uint32_t>(entry+0x20);
+        if (!len || len > 48 || !assert_readable(text,len)) continue;
+        const auto is = [&](const char* key){ return name_is(text,len,key); };
+        commands |= is("KHELP_RUSH") || is("KHELP_INTEL") || is("KHELP_ASSIST_BATTLE");
+        skills |= is("KHELP_PERSONA_STATE") || is("KHELP_PERSONA_PREV") || is("KHELP_PERSONA_NEXT");
+        target |= is("KHELP_TARGET_L") || is("KHELP_TARGET_R");
+        // Casino target OK and RUSH still accept clicks with state 2.
+        const auto state = ld<uint8_t>(entry+0x40);
+        if (state && !(state == 2 && (is("KHELP_OK") || is("KHELP_RUSH")))) continue;
+        if (!(ld<float>(entry+0x4c)>0 && ld<float>(entry+0x50)>0)) continue;
+        ok |= is("KHELP_OK");
+        cancel |= is("KHELP_CANCEL");
+        if (is("KHELP_ANALYZE")) flags |= 1;
+        if (is("KHELP_INTEL")) flags |= 2;
+        if (is("KHELP_ASSIST_BATTLE")) flags |= 4;
+        if (is("KHELP_RUSH")) flags |= 8;
+        if (is("KHELP_PERSONA_PREV")) flags |= 16;
+        if (is("KHELP_PERSONA_NEXT")) flags |= 32;
+        if (is("KHELP_TARGET_L")) flags |= 64;
+        if (is("KHELP_TARGET_R")) flags |= 128;
+        if (is("KHELP_PERSONA_STATE")) flags |= 256;
+    }
+    return battle | flags | (commands ? 0x400 : skills ? 0x800 : target ? 0x1000 : 0) |
+           (ok ? 0x2000 : 0) | (cancel ? 0x4000 : 0);
+}
+#endif
+
 // A scenario event's task: D<nn>_..._START (D00_01_e100_102_START, D00_01_e100_305_af_START; the whole scene, where
 // EventSkip and General_* come and go: the cover runs and the wire swing run without them).
 bool scenario_event(uint64_t name, uint32_t len) {
     if (!name || len < 10 || len > 63) return false;
-    char b[64];
-    for (uint32_t k = 0; k < len; k++) b[k] = char(ld<uint8_t>(name + k));
+    const auto* b = reinterpret_cast<const uint8_t*>(name);
     return b[0] == 'D' && b[1] >= '0' && b[1] <= '9' && b[2] >= '0' && b[2] <= '9' && b[3] == '_' &&
            std::memcmp(b + len - 6, "_START", 6) == 0;
 }
@@ -603,17 +676,31 @@ void scan_tasks() {
         if (now != trace) log("p5r: task trace %s", now ? "on" : "off");
         trace = now;
     }
-    if (calls++ % 4 && !p5r_high_rate && !high_rate_requested() && !g_scene_boot && !g_scene_loading && !(bookmark_mode && (bookmark_active || !bookmark_started))) return;
+    const bool request_high_rate = high_rate_requested();
+    if (calls++ % 4 && !p5r_high_rate && !request_high_rate && !g_scene_boot && !g_scene_loading && !(bookmark_mode && (bookmark_active || !bookmark_started))) return;
     t_fast_load = FastLoad::Off;
     const bool was_high = p5r_high_rate;
     p5r_high_rate = false;
-    p5r_high_rate_fps = requested_high_rate_cap() ? requested_high_rate_cap() : 120;
     const uint64_t g = ld<uint64_t>(g_main_base + 0x2209f50);
     if (!g) return;
     static std::vector<std::string> last;
     std::vector<std::string> cur;
     bool title = false, event = false, battle = false, skip = false, movie = false, logo = false;
     bool network = false, net_login = false, camp_main = false;
+#if defined(__ANDROID__) && defined(NX_P5R)
+    // Reuse the existing task walk. Only the touch deck needs subpage fields.
+    static uint64_t next_page_sample = 0;
+    const bool sample_page = plat::stick_only_layout() && plat::monotonic_ns() >= next_page_sample;
+    unsigned step = 0, help = 0, map_page = 0, field_page = 0, title_step = 0;
+    unsigned tutorial = 0, playback = 0, overlay_page = 0;
+    bool simple_menu = false, panel_window = false, expanded_map = false;
+    bool cover_filter = false, cover_run = false;
+    unsigned field_action = 0;
+    uint64_t key_help = 0;
+    bool rush = false;
+    bool script_movie = false;
+    const uint64_t message = sample_page ? ld<uint64_t>(g_main_base + 0x22c1890) : 0;
+#endif
     bool field_pad = false, field_camera = false, field_fade = false, general_script = false;
     bool event_skip = false, scenario_battle_01 = false;
     bool event_post_effect = false, event_ctrl_fade = false, map_scenario = false;
@@ -636,11 +723,9 @@ void scan_tasks() {
                 if (state >= 7) g_scene_boot = false;
             }
         }
-        if (high_rate_requested()) {
-            field_fade |= name_is(name, len, "fld_fade_sync");
-            field_pad |= name_is(name, len, "fld Pad LOG");
-            field_camera |= name_is(name, len, "field camera CTRL");
-        }
+        if (request_high_rate) field_fade |= name_is(name, len, "fld_fade_sync");
+        field_pad |= name_is(name, len, "fld Pad LOG");
+        field_camera |= name_is(name, len, "field camera CTRL");
         event_skip |= name_is(name, len, "EventSkip");
         scenario_battle_01 |= name_is(name, len, "D00_SCENARIO_BATTLE_01") ||
                               name_is(name, len, "D00_03_SCENARIO_BATTLE_01");
@@ -654,8 +739,76 @@ void scan_tasks() {
             g_scene_loading = false;
             log("p5r: scene test ready: normal pacing");
         }
-        battle = battle || name_is(name, len, "battle");
+        if (name_is(name, len, "battle")) {
+            battle = true;
+#if defined(__ANDROID__) && defined(NX_P5R)
+            if (sample_page) rush = battle_rush_active(ld<uint64_t>(t + 0x48));
+#endif
+        }
         camp_main = camp_main || name_is(name, len, "CAMP_MAIN");
+#if defined(__ANDROID__) && defined(NX_P5R)
+        // EventSkip: eligibility +8fde60, Auto +8fdf20, fast on/off +8fbb6c/+8fbca4.
+        if (message && ld<uint64_t>(t + 0xb8) == message) {
+            const uint64_t w = ld<uint64_t>(t + 0x48);
+            if (assert_readable(w,0x90)) {
+                const unsigned flags = ld<uint32_t>(w + 0x38);
+                const uint64_t modal = ld<uint64_t>(g_main_base + 0x22c8f78);
+                if (flags & 4) playback |= 0x100000;
+                else if ((flags & 0xa0000020) == 0x20 && ld<uint8_t>(w + 0x34) &&
+                         ld<uint8_t>(w + 0x35) && ld<int32_t>(w + 0x40) > 0 && !ld<uint8_t>(w + 0x8f) &&
+                         (!modal || (assert_readable(modal,4) && ld<int32_t>(modal) <= 2)))
+                    playback |= 0x40000 | ((flags & 0x40000000) ? 0x80000 : 0);
+            }
+        }
+        if (sample_page && len == 16) {
+            cover_filter |= name_is(name,len,"fld_cover_filter");
+            cover_run |= name_is(name,len,"fld_pc_cover_run");
+        }
+        if (sample_page && (len == 9 || len == 19 || len == 8 || len == 10 || len == 21 || len == 16 || len == 17 || len == 14)) {
+            const uint64_t w = ld<uint64_t>(t + 0x48);
+            if (name_is(name,len,"name_entry") && assert_readable(w,0xa9)) {
+                // RT cycles both alphabets. +a8 fades in with the name confirmation prompt.
+                const auto alphabet = ld<uint32_t>(w+0x20);
+                overlay_page = alphabet == 0x10002 ? 19 : alphabet == 0x20001 ? 20 : 21;
+                if (ld<uint8_t>(w+0xa8) == 0xff) overlay_page += 3;
+            } else if (name_is(name,len,"CMP_DIFFICULT_SETTING")) overlay_page = 18;
+            else if (name_is(name,len,"itfBacklogDraw") && assert_readable(w,16) &&
+                     ld<uint32_t>(w+0xc) == 12) overlay_page = 17;
+            else if (name_is(name,len,"FLD_PANEL_WIRE_TARGET") && assert_readable(w,0x22)) {
+                // Target draw at +c60cc8 is gated by bit zero.
+                if (ld<uint16_t>(w + 0x20) & 1) playback |= 0x400000;
+            } else if (name_is(name,len,"CMP_SYSTEM_SIMPLE")) simple_menu = true;
+            else if (name_is(name,len,"fld_panel_window")) panel_window = true;
+            else if (name_is(name,len,"scrMoviePlayProc")) script_movie = true;
+            else if (name_is(name,len,"fld_main") && assert_readable(w,0x1f4) &&
+                     ld<uint32_t>(w) == 0x464d574b && ld<uint16_t>(w+0x1f0) == 150) {
+                const auto area = ld<uint16_t>(w+0x1f2);
+                if (area == 2 || area == 3) tutorial = 9 + area;
+            } else if (name_is(name,len,"TITLE_DRAW") && assert_readable(w,4))
+                title_step = ld<uint16_t>(w + 2);
+            else if (name_is(name,len,"CAMP_MAIN") && assert_readable(w,8))
+                step = ld<uint32_t>(w + 4) & 255;
+            else if (name_is(name,len,"KeyHelpMouseControl") && assert_readable(w,0x28)) {
+                key_help = w;
+                help = ld<uint32_t>(w + 0x24) & 255;
+            }
+            else if (name_is(name,len,"fld_lmap") && assert_readable(w,0x24)) {
+                const unsigned mode = ld<uint32_t>(w + 0x1c);
+                map_page = mode == 320 ? 7 : mode == 1016 ? 8 : 9;
+            } else if (name_is(name,len,"fld_panel") && assert_readable(w,0x140)) {
+                unsigned kind = ld<uint32_t>(w + 0x138);
+                expanded_map = assert_readable(w,0x244) && ld<uint32_t>(w + 0x240) == 8;
+                if (ld<uint32_t>(w + 0xb4) & 1) {
+                    field_page = kind == 5 ? 3 : kind ? 4 : 2;
+                    const unsigned prompt = ld<uint32_t>(w + 0x13c);
+                    // Active fld_panel ACTION prompts. A door and cover both use kind 4.
+                    field_action = kind == 4 && prompt == 16 ? 0x4000000u :
+                                   kind == 4 && prompt == 61 ? 0x2000000u :
+                                   kind == 5 ? 0x800000u : kind ? 0x1000000u : 0u;
+                }
+            }
+        }
+#endif
         logo = logo || name_is(name, len, "LOGO_DRAW");
         network = network || name_is(name, len, "GAME_SEQUENCE_NEWTORK");
         net_login = net_login || name_is(name, len, "netLoginProc");
@@ -720,6 +873,28 @@ void scan_tasks() {
     g_touch_mouse_ui = touch_mouse_ui;
     g_touch_mouse_event_or_battle = event || battle;
     plat::set_touch_mouse_ui_open(g_touch_mouse_ui);
+#ifdef __ANDROID__
+    bool camera_controls = field_pad && field_camera && !touch_mouse_ui && !event && !battle && !skip;
+#ifdef NX_P5R
+    static bool map_open = false;
+    if (sample_page) {
+        next_page_sample = plat::monotonic_ns() + 65000000;
+        if (!map_page && panel_window && expanded_map) map_page = 14;
+        map_open = map_page != 0 || simple_menu || overlay_page != 0;
+        // 150/003 keeps the filter during scripted transfers, before B is available.
+        const bool can_leave_cover = tutorial == 12 && field_pad && field_page == 2 && cover_filter && !cover_run;
+        plat::set_touch_page(battle ? (battle_touch_page(key_help) | (rush ? 0x8000u : 0u)) : overlay_page ? overlay_page : playback | (camp_main ? (0x10000u | (step << 8) | help) :
+            title ? (0x20000u | title_step) : simple_menu ? 15 : map_page ? map_page :
+            (!title_seen || startup_ui) && !field_pad && !event && !script_movie ? 1 :
+            (movie || script_movie) ? 13 : event ? 6 :
+            can_leave_cover ? 16 :
+            tutorial ? tutorial | field_action :
+            field_pad && field_page ? ((scenario_battle_01 || skip ? 10 : field_page) | (field_action & 0x6000000u)) : 0));
+    }
+    camera_controls &= !map_open;
+#endif
+    plat::set_touch_field_camera(camera_controls);
+#endif
     const bool scene = (title || event) && !battle;
     static const bool field_on = env_int("NX_P5R_FIELD_SCENES", 1) != 0;
     // Restrict discrete step pacing (cap, cap/2, cap/3 = 30, 15, 10) strictly to scripted field scenes (with EventSkip/General_*)
@@ -741,7 +916,7 @@ void scan_tasks() {
     g_scene = scene, g_field_scene = field;
     // Allow the casino battle intros as soon as their scenario tasks are present.
     const bool battle_01_event = scenario_battle_01 && event && !battle;
-    const bool eligible = high_rate_requested() && n < 400 && !g_scene_boot && !g_scene_loading &&
+    const bool eligible = request_high_rate && n < 400 && !g_scene_boot && !g_scene_loading &&
         !title && !movie && !logo && !network && !net_login;
     const bool realtime_event = event && event_post_effect && event_ctrl_fade && event_skip && !battle;
     const bool map_camera_script = map_scenario && field_pad && field_camera && !event;
@@ -760,7 +935,7 @@ void scan_tasks() {
     if (!p5r_high_rate) last_gate_ns = 0;
     if (was_high != p5r_high_rate)
         log("p5r: adaptive cap %d (field=%d camp=%d)", cap_fps(), field_pad && field_camera, camp_main);
-    if (plat::kDiagnostics && high_rate_requested()) {
+    if (plat::kDiagnostics && request_high_rate) {
         static bool have_gate = false, prev_battle = false, prev_event = false, prev_skip = false;
         static bool prev_movie = false, prev_camp = false, prev_field = false, prev_fade = false, prev_high = false;
         const bool field_gate = field_pad && field_camera;
@@ -824,12 +999,16 @@ static uint64_t g_mouse_relative_state_hook = 0;
 static thread_local bool g_touch_camera_override = false;
 
 bool touch_mouse_mode_enabled();
+bool touch_click_enabled() {
+    const char* mode = std::getenv("NX_CAMERA_MODE");
+    return touch_mouse_mode_enabled() || (mode && (!std::strcmp(mode, "float") || !std::strcmp(mode, "fixed")));
+}
 
 void mouse_peripheral_trace(CPU& c) {
     const uint64_t peripheral = c.x[0];
     const uint32_t type_before = peripheral ? ld<uint32_t>(peripheral + 0x20) : 0xffffffffu;
     const uint32_t active_before = peripheral ? ld<uint32_t>(peripheral + 0x24) : 0xffffffffu;
-    if (touch_mouse_mode_enabled() && g_main_base) {
+    if (touch_click_enabled() && g_main_base) {
         const auto state = plat::touch_mouse_state();
         static thread_local int previous_x = 0, previous_y = 0;
         const int x = int(uint32_t(state.x) * state.window_width / 65535);
@@ -886,7 +1065,7 @@ void mouse_update_trace(CPU& c) {
         std::memcpy(reinterpret_cast<void*>(g_main_base + 0x2326f20), &mouse.wheel, sizeof(mouse.wheel));
         was_physical = physical;
     }
-    if (touch_mouse_mode_enabled()) {
+    if (touch_click_enabled()) {
         const bool queued_click = plat::take_touch_mouse_click();
         if (!physical && queued_click && manager && count) touch_mouse_click_frames = 2;
         if (!manager || !count) {
@@ -896,7 +1075,7 @@ void mouse_update_trace(CPU& c) {
             std::memcpy(reinterpret_cast<void*>(g_main_base + 0x2326f38), &released, sizeof(released));
         }
     }
-    if (touch_mouse_mode_enabled() && manager && count) {
+    if (touch_click_enabled() && manager && count) {
         const auto state = plat::touch_mouse_state();
         const float width = ld<float>(manager + 0x10);
         const float height = ld<float>(manager + 0x14);
@@ -984,10 +1163,31 @@ void mouse_update_trace(CPU& c) {
             manager ? ld<uint32_t>(manager + 0x5c) : 0);
 }
 
+// F27810 iterates this listener's entries. Fix the per-entry click action
+// (+3C, copied by F22718) before dispatch, leaving pad mappings untouched.
+static void fix_fusion_help(uint64_t work) {
+    if (!work || ld<uint32_t>(work + 0x20) != 10) return;
+    const auto label = ld<uint64_t>(work + 0x18);
+    if (!assert_readable(label, 10) || !name_is(label, 10, "fclKeyHelp")) return;
+    const auto list = ld<uint64_t>(work + 0x80), count = ld<uint64_t>(work + 0x88);
+    if (!count || count > 10 || !assert_readable(list, count * 8)) return;
+    for (unsigned i = 0; i < count; ++i) {
+        const auto entry = ld<uint64_t>(list + i * 8);
+        if (!assert_readable(entry, 0x40) || ld<uint32_t>(entry + 0x20) != 22) continue;
+        const auto name = ld<uint64_t>(entry + 0x18);
+        if (!assert_readable(name, 23) || ld<uint8_t>(name + 22)) continue;
+        const auto original = ld<uint32_t>(entry + 0x3c);
+        const uint32_t action = p5r::fusion_help_action(reinterpret_cast<const char*>(name), original);
+        if (action != original && (vm_query(entry).perm & 2))
+            std::memcpy(reinterpret_cast<void*>(entry + 0x3c), &action, sizeof(action));
+    }
+}
+
 void mouse_hit_trace(CPU& c) {
     const uint64_t work = c.x[0];
+    fix_fusion_help(work);
     call(c, g_mouse_hit_hook);
-    if (touch_mouse_mode_enabled() && work) {
+    if (touch_click_enabled() && work) {
         if (ld<uint64_t>(work + 0x100) || ld<uint64_t>(work + 0x110)) plat::mark_touch_mouse_ui_hit();
         const auto state = plat::touch_mouse_state();
         static std::atomic<uint64_t> previous{~uint64_t(0)};
@@ -1821,6 +2021,7 @@ static void action_track_export(uint64_t k, uint64_t p) {
         if (current[id] != ld<uint16_t>(p + 2 * id) ||
             (!mask(current[id]) && (editable(id) || current[id]))) return;
     }
+    plat::set_touch_action_masks(current[33], current[35], current[42]);
     if (current == g_action_observed) return;
     if (action_publish(g_action_profile + ".next", action_delta(g_action_native, current))) {
         g_action_observed = current;
@@ -1922,6 +2123,7 @@ static void action_apply_loaded(const SystemParse& ctx) {
             }
         }
     }
+    plat::set_touch_action_masks(target[33], target[35], target[42]);
     unsigned changed = 0;
     for (int id : ids) if ((editable(id) || managed(id)) && ld<uint16_t>(k + 0x18 + 2 * id) != target[id]) {
         st<uint16_t>(k + 0x18 + 2 * id, target[id]);
@@ -2728,6 +2930,10 @@ void game::after_init() {
             ld<uint32_t>(m->base + 0xfb91d0) == 0xfc190fe8 &&
             ld<uint32_t>(m->base + 0xfb9200) == 0x4ea01c08) {
             dispatch_fn = hook_function(m->base + 0xfb91d0, speed_dispatch);
+            if (ld<uint32_t>(m->base + 0xbab930) == 0xd10603ff &&
+                ld<uint32_t>(m->base + 0xbac77c) == 0x97fa9449)
+                panel_draw_fn = hook_function(m->base + 0xbab930, draw_field_panel);
+            log("p5r: field guide hook=%d", !!panel_draw_fn);
             log("p5r speed: dispatch=%d", !!dispatch_fn);
         }
         const char* keyboard = std::getenv("NX_P5R_KEYBOARD");
@@ -2952,6 +3158,10 @@ void game::first_frame() {}
 #include <jni.h>
 #include <sys/mman.h>
 #include <fstream>
+extern "C" JNIEXPORT void JNICALL
+Java_io_github_p5rrecomp_GameActivity_setGuideMode(JNIEnv*, jclass, jint mode) {
+    nx::guide_mode.store(mode, std::memory_order_relaxed);
+}
 static bool cheat_mode() {
     std::ifstream config(nx::plat::data_root() + "/config.txt");
     std::string line;
@@ -2979,27 +3189,51 @@ Java_io_github_p5rrecomp_CheatPanel_effect(JNIEnv*, jclass, jint id, jdouble ena
         }
         return multiplier ? rate(Trainer(id)) : trainer[id].load();
     }
-    // Ammunition debit entry; float interpolation before the bobber position store.
-    static constexpr struct { uint32_t offset, original, enabled, checkOffset, check; } sites[] = {
+    struct Site { uint32_t offset, original, enabled, checkOffset, check; };
+    static constexpr Site ammo[] = {
         {0x8a64e0, 0x79452809, 0xd65f03c0, 0x8a64f4, 0x79052808},
-        {0xd6cdbc, 0x1e20282c, 0x1e2c100c, 0xd6cdd0, 0xbd12d34c}
+        // Only the ammo-debit path (bit 12 set). Jump past the debit and the
+        // action's remaining-shot decrement to 135c14. Keep all end checks.
+        {0x135b70, 0xd0010696, 0x14000029, 0x135b6c, 0x366004c8}
     };
-    const auto site = sites[id];
-    const auto addr = g_main_base + site.offset;
-    const auto current = ld<uint32_t>(addr);
-    if (ld<uint32_t>(g_main_base + site.checkOffset) != site.check ||
-        (current != site.original && current != site.enabled)) return -1;
-    if (enable < 0 || (current == site.enabled) == bool(enable)) return current == site.enabled;
+    static constexpr Site fishing{0xd6cdbc, 0x1e20282c, 0x1e2c100c, 0xd6cdd0, 0xbd12d34c};
+    const Site* sites = id == Ammo ? ammo : &fishing;
+    const int count = id == Ammo ? 2 : 1;
+    if (id == Ammo && (ld<uint32_t>(g_main_base + 0x135bc0) != 0x941dc248 ||
+                       ld<uint32_t>(g_main_base + 0x135c10) != 0x7902e348)) return -1;
     const size_t size = getpagesize();
-    auto* page = reinterpret_cast<void*>(addr & ~(size - 1));
-    if (mprotect(page, size, PROT_READ | PROT_WRITE)) return -1;
-    *reinterpret_cast<uint32_t*>(addr) = enable ? site.enabled : site.original;
-    __builtin___clear_cache(reinterpret_cast<char*>(addr), reinterpret_cast<char*>(addr + 4));
-    if (mprotect(page, size, PROT_READ | PROT_EXEC)) {
-        log("p5r cheat: failed to restore guest text protection");
-        return -1;
+    void* pages[2];
+    int active = 0;
+    for (int i = 0; i < count; ++i) {
+        const auto& site = sites[i];
+        const auto addr = g_main_base + site.offset;
+        const auto current = ld<uint32_t>(addr);
+        if (ld<uint32_t>(g_main_base + site.checkOffset) != site.check ||
+            (current != site.original && current != site.enabled)) return -1;
+        active += current == site.enabled;
+        pages[i] = reinterpret_cast<void*>(addr & ~(size - 1));
     }
-    return ld<uint32_t>(addr) == site.enabled;
+    if (enable < 0) return active == count ? 1 : active == 0 ? 0 : -1;
+    if (active == (enable ? count : 0)) return enable != 0;
+
+    // Make both pages writable before changing either instruction.
+    int writable = 0;
+    while (writable < count && !mprotect(pages[writable], size, PROT_READ | PROT_WRITE)) ++writable;
+    bool ok = writable == count;
+    if (ok) {
+        for (int i = 0; i < count; ++i) {
+            const auto addr = g_main_base + sites[i].offset;
+            *reinterpret_cast<uint32_t*>(addr) = enable ? sites[i].enabled : sites[i].original;
+            __builtin___clear_cache(reinterpret_cast<char*>(addr), reinterpret_cast<char*>(addr + 4));
+        }
+    }
+    while (writable > 0) {
+        if (mprotect(pages[--writable], size, PROT_READ | PROT_EXEC)) {
+            log("p5r cheat: failed to restore guest text protection");
+            ok = false;
+        }
+    }
+    return ok ? int(enable != 0) : -1;
 }
 
 

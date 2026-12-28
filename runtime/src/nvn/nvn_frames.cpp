@@ -103,6 +103,7 @@ struct ReadbackBlock {
     VkBuffer buffer = VK_NULL_HANDLE;
     VkDeviceMemory memory = VK_NULL_HANDLE;
     uint8_t* ptr = nullptr;
+    VkDeviceSize atom = 1, invalidate_size = 0;
     bool coherent = false, used = false;
 };
 constexpr uint64_t kReadbackCapacity = 12ull << 20;
@@ -147,7 +148,7 @@ bool make_readback(ReadbackBlock& b) {
         return false;
     }
     VkDeviceMemory memory = VK_NULL_HANDLE;
-    if (p_vkAllocateMemory(d, &ai, nullptr, &memory) != VK_SUCCESS) {
+    if (allocate_gpu_memory(ai, memory) != VK_SUCCESS) {
         p_vkDestroyBuffer(d, buffer, nullptr);
         return false;
     }
@@ -162,6 +163,11 @@ bool make_readback(ReadbackBlock& b) {
     b.memory = memory;
     b.ptr = static_cast<uint8_t*>(ptr);
     b.coherent = coherent;
+    if (!coherent) {
+        VkPhysicalDeviceProperties props{};
+        p_vkGetPhysicalDeviceProperties(vk_physical(), &props);
+        b.atom = props.limits.nonCoherentAtomSize;
+    }
     if (plat::kDiagnostics)
         log("p5r cached readback: memory type %u coherent=%d capacity=%llu", ai.memoryTypeIndex,
             int(b.coherent), (unsigned long long)kReadbackCapacity);
@@ -175,7 +181,7 @@ void invalidate_readback(Slot& s) {
         VkMappedMemoryRange range{VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE};
         range.memory = b.memory;
         range.offset = 0;
-        range.size = VK_WHOLE_SIZE;
+        range.size = b.invalidate_size;
         if (p_vkInvalidateMappedMemoryRanges(vk_device(), 1, &range) != VK_SUCCESS)
             gpu_hung("cached readback invalidate failed");
     }
@@ -318,7 +324,7 @@ StagingEntry alloc_or_reuse_staging(uint64_t want_size, VkBufferUsageFlags usage
     ai.memoryTypeIndex = upload_memory_type(req.memoryTypeBits);
     VkDeviceMemory mem = VK_NULL_HANDLE;
     void* p = nullptr;
-    if (p_vkAllocateMemory(d, &ai, nullptr, &mem) != VK_SUCCESS || p_vkBindBufferMemory(d, buf, mem, 0) ||
+    if (allocate_gpu_memory(ai, mem) != VK_SUCCESS || p_vkBindBufferMemory(d, buf, mem, 0) ||
         p_vkMapMemory(d, mem, 0, VK_WHOLE_SIZE, 0, &p) != VK_SUCCESS) {
         p_vkDestroyBuffer(d, buf, nullptr);
         if (mem) p_vkFreeMemory(d, mem, nullptr);
@@ -918,6 +924,10 @@ Upload frame_cached_readback_alloc(uint64_t size) {
             return {};
         }
         b.used = true;
+        // Only the prefix written by this submit needs invalidation. The allocation
+        // is fully mapped, so use the whole range if alignment would exceed it.
+        const VkDeviceSize aligned = (size + b.atom - 1) & ~(b.atom - 1);
+        b.invalidate_size = aligned <= kReadbackCapacity ? aligned : VK_WHOLE_SIZE;
         g_current->cached_readback = int(k);
         unsigned active = 0;
         for (const ReadbackBlock& x : g_readback) active += x.used;
@@ -955,8 +965,8 @@ bool image_census_enabled() {
 }
 
 void image_allocation_record(GpuImage& image, uint64_t bytes) {
-    if (!image_census_enabled()) return;
     image.allocation_bytes = bytes;
+    if (!image_census_enabled()) return;
     const uint64_t live = g_image_bytes.fetch_add(bytes) + bytes;
     uint64_t peak = g_image_peak.load();
     while (live > peak && !g_image_peak.compare_exchange_weak(peak, live)) {}
@@ -964,7 +974,7 @@ void image_allocation_record(GpuImage& image, uint64_t bytes) {
 }
 
 void image_allocation_release(GpuImage& image) {
-    if (!image.allocation_bytes) return;
+    if (!image.allocation_bytes || !image_census_enabled()) return;
     g_image_bytes.fetch_sub(image.allocation_bytes);
     g_image_frees.fetch_add(1);
     image.allocation_bytes = 0;
@@ -1215,6 +1225,65 @@ bool gpu_wait(uint64_t serial) {
     return true;
 }
 
+static void destroy_retired_image(GpuImage& img) {
+    forget_image_views(img, false);
+    // v4: 1x1 destruction (the image is really being destroyed, not pooled).
+    if (cdiag::on() && img.width == 1 && img.height == 1)
+        cdiag::e1_run(cdiag::E1_DESTROY, replay_frame_id(), frame_recording_serial(), 0, 0, &img,
+                      uint64_t(reinterpret_cast<uintptr_t>(img.image)),
+                      cdiag::image_gen(&img, uint64_t(reinterpret_cast<uintptr_t>(img.image))), 0, 0, 1, 1,
+                      0.0f, 1, "vkDestroyImage");
+    if (img.view) p_vkDestroyImageView(vk_device(), img.view, nullptr);
+    p_vkDestroyImage(vk_device(), img.image, nullptr);
+    if (img.memory) image_allocation_release(img), p_vkFreeMemory(vk_device(), img.memory, nullptr);
+    img.image = VK_NULL_HANDLE, img.memory = VK_NULL_HANDLE, img.view = VK_NULL_HANDLE;
+}
+
+// GPU lock held. Only these pools have already passed their completion fences.
+// Leave active uploads, pending retirements and recoverable render targets alone.
+void trim_gpu_cache(const char* reason) {
+    decltype(g_free_images) images;
+    decltype(g_staging_pool) buffers;
+    uint64_t bytes;
+    {
+        std::lock_guard lk(g_grave_lock);
+        images.swap(g_free_images);
+        g_free_image_count = 0;
+        buffers.swap(g_staging_pool);
+        bytes = g_staging_pool_bytes;
+        g_staging_pool_bytes = 0;
+    }
+    unsigned count = 0;
+    for (auto& [key, entries] : images)
+        for (auto& img : entries) {
+            img->in_free_pool = false;
+            if (img.use_count() != 1) continue;
+            bytes += img->allocation_bytes;
+            destroy_retired_image(*img);
+            ++count;
+        }
+    for (auto& e : buffers) {
+        p_vkUnmapMemory(vk_device(), e.memory);
+        p_vkDestroyBuffer(vk_device(), e.buffer, nullptr);
+        p_vkFreeMemory(vk_device(), e.memory, nullptr);
+    }
+    log("nvn/vk: memory trim (%s): %u images, %zu staging, %llu KiB", reason, count,
+        buffers.size(), (unsigned long long)(bytes >> 10));
+}
+
+VkResult allocate_gpu_memory(const VkMemoryAllocateInfo& ai, VkDeviceMemory& out) {
+    VkResult result = p_vkAllocateMemory(vk_device(), &ai, nullptr, &out);
+    if (result == VK_ERROR_OUT_OF_DEVICE_MEMORY || result == VK_ERROR_OUT_OF_HOST_MEMORY) {
+        trim_gpu_cache("allocation");
+        VkResult retry = p_vkAllocateMemory(vk_device(), &ai, nullptr, &out);
+        log("nvn/vk: memory retry %llu bytes type %u: %d -> %d", (unsigned long long)ai.allocationSize,
+            ai.memoryTypeIndex, int(result), int(retry));
+        result = retry;
+    }
+    if (result != VK_SUCCESS) out = VK_NULL_HANDLE;
+    return result;
+}
+
 void free_retired_images(uint64_t completed) {
     std::vector<std::shared_ptr<GpuImage>> dead;
     {
@@ -1266,17 +1335,7 @@ void free_retired_images(uint64_t completed) {
                 continue;
             }
         }
-        forget_image_views(*img, false);
-        // v4: 1x1 destruction (the image is really being destroyed, not pooled).
-        if (cdiag::on() && img->width == 1 && img->height == 1)
-            cdiag::e1_run(cdiag::E1_DESTROY, replay_frame_id(), frame_recording_serial(), 0, 0, img.get(),
-                          uint64_t(reinterpret_cast<uintptr_t>(img->image)),
-                          cdiag::image_gen(img.get(), uint64_t(reinterpret_cast<uintptr_t>(img->image))), 0, 0, 1, 1,
-                          0.0f, 1, "vkDestroyImage");
-        if (img->view) p_vkDestroyImageView(vk_device(), img->view, nullptr);
-        p_vkDestroyImage(vk_device(), img->image, nullptr);
-        if (img->memory) image_allocation_release(*img), p_vkFreeMemory(vk_device(), img->memory, nullptr);
-        img->image = VK_NULL_HANDLE, img->memory = VK_NULL_HANDLE, img->view = VK_NULL_HANDLE;
+        destroy_retired_image(*img);
     }
 }
 
@@ -1367,7 +1426,7 @@ Texture::~Texture() {
 // once the submit being recorded is retired (as images in the grave). Falls back to the ring if allocation fails.
 Upload staging_alloc(uint64_t size) {
     StagingEntry e = alloc_or_reuse_staging(size, VK_BUFFER_USAGE_TRANSFER_SRC_BIT);
-    if (!e.ptr) return upload_alloc(size, 16);
+    if (!e.ptr) return size <= upload_capacity() ? upload_alloc(size, 16) : Upload{};
     return {e.buffer, 0, e.ptr};
 }
 

@@ -7,6 +7,8 @@
 #include <string>
 
 #include "nvn_vk.h"
+#include "platform.h"
+#include <cstdio>
 
 namespace nx::nvn {
 
@@ -86,6 +88,70 @@ void log_device_caps(VkPhysicalDevice physical, const std::vector<VkExtensionPro
     }
     log("nvn/vk: memory types (D device-local, V host-visible, C coherent, $ cached, L lazy):%s", types.c_str());
 }
+
+// A single launch snapshot for manual export. Budgets are advisory and never change a user's preset.
+void write_gpu_report(const VkPhysicalDeviceProperties& props, const std::vector<VkExtensionProperties>& extensions,
+                      const char* stage, VkResult result) {
+#if defined(__ANDROID__) && defined(NX_P5R)
+    const std::string root = plat::data_root();
+    if (root.empty()) return;
+    FILE* f = plat::fopen_utf8(root + "/gpu-capabilities.txt", "wb");
+    if (!f) return;
+    std::fprintf(f, "Vulkan init: %s (%d)\nGPU: %s vendor=%#x device=%#x driver=%#x Vulkan=%u.%u.%u\n",
+                 stage, int(result), props.deviceName, props.vendorID, props.deviceID, props.driverVersion,
+                 VK_API_VERSION_MAJOR(props.apiVersion), VK_API_VERSION_MINOR(props.apiVersion),
+                 VK_API_VERSION_PATCH(props.apiVersion));
+    std::fprintf(f, "Max image 2D=%u framebuffer=%ux%u max allocations=%u swapchain=%d\n",
+                 props.limits.maxImageDimension2D, props.limits.maxFramebufferWidth, props.limits.maxFramebufferHeight,
+                 props.limits.maxMemoryAllocationCount, int(extension_present(extensions, VK_KHR_SWAPCHAIN_EXTENSION_NAME)));
+    if (result != VK_SUCCESS) {
+        std::fclose(f);
+        return;
+    }
+    const auto& features = vk_features();
+    std::fprintf(f, "Image format list=%s mirror clamp=%d anisotropy=%d max=%.1f max LOD bias=%.2f\n",
+                 vk_omit_image_format_list() ? "omitted" : props.apiVersion >= VK_API_VERSION_1_2 ? "core" : "extension",
+                 int(vk_mirror_clamp()), int(features.samplerAnisotropy), props.limits.maxSamplerAnisotropy,
+                 props.limits.maxSamplerLodBias);
+    std::fprintf(f, "BC support=%d native mask (NVN 41..50)=%04x forced decode=%d ASTC LDR=%d native=%d\n",
+                 int(features.textureCompressionBC), vk_bc_native_mask(), int(std::getenv("NX_FORCE_BC_DECODE") != nullptr),
+                 int(features.textureCompressionASTC_LDR), int(astc_native()));
+    std::fprintf(f, "HDR=%s dynamic rendering=%d dynamic culling=%d robust buffers=%d\n",
+                 native_r11g11b10() ? "R11G11B10F" : "RGBA16F", int(vk_dynamic_rendering()),
+                 int(vk_dynamic_caps().cull_mode), int(features.robustBufferAccess));
+    for (VkFormat format : {VK_FORMAT_R8G8B8A8_UNORM, VK_FORMAT_R8G8B8A8_SRGB, VK_FORMAT_R16G16B16A16_SFLOAT,
+                            VK_FORMAT_D32_SFLOAT_S8_UINT, VK_FORMAT_D24_UNORM_S8_UINT}) {
+        VkFormatProperties fp{};
+        p_vkGetPhysicalDeviceFormatProperties(vk_physical(), format, &fp);
+        const auto bits = fp.optimalTilingFeatures;
+        std::fprintf(f, "VkFormat %d optimal=%#x sampled=%d linear=%d transferSrc=%d transferDst=%d blitSrc=%d blitDst=%d\n",
+                     int(format), bits, !!(bits & VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT),
+                     !!(bits & VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT),
+                     !!(bits & VK_FORMAT_FEATURE_TRANSFER_SRC_BIT), !!(bits & VK_FORMAT_FEATURE_TRANSFER_DST_BIT),
+                     !!(bits & VK_FORMAT_FEATURE_BLIT_SRC_BIT), !!(bits & VK_FORMAT_FEATURE_BLIT_DST_BIT));
+    }
+    VkPhysicalDeviceMemoryBudgetPropertiesEXT budget{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_BUDGET_PROPERTIES_EXT};
+    VkPhysicalDeviceMemoryProperties2 mp{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_PROPERTIES_2};
+    bool available = extension_present(extensions, VK_EXT_MEMORY_BUDGET_EXTENSION_NAME) && p_vkGetPhysicalDeviceMemoryProperties2;
+    if (available) {
+        mp.pNext = &budget;
+        p_vkGetPhysicalDeviceMemoryProperties2(vk_physical(), &mp);
+    } else {
+        p_vkGetPhysicalDeviceMemoryProperties(vk_physical(), &mp.memoryProperties);
+        std::fprintf(f, "Memory budget unavailable\n");
+    }
+    for (uint32_t i = 0; i < mp.memoryProperties.memoryHeapCount; ++i) {
+        const auto& heap = mp.memoryProperties.memoryHeaps[i];
+        std::fprintf(f, "Heap %u flags=%#x size=%llu MiB", i, heap.flags, (unsigned long long)(heap.size >> 20));
+        if (available) std::fprintf(f, " launch budget=%llu usage=%llu MiB",
+                                    (unsigned long long)(budget.heapBudget[i] >> 20),
+                                    (unsigned long long)(budget.heapUsage[i] >> 20));
+        std::fputc('\n', f);
+    }
+    std::fclose(f);
+#endif
+}
+
 
 // NVN's R11G11B10F (0x3f) as B10G11R11_UFLOAT_PACK32 (docs/nvn/android-perf/PHASE4.md G2): the same bits (R in 0-10,
 // G 11-21, B 22-31), half the bytes of the RGBA16F it is stored as elsewhere, for every load, store and sample of the

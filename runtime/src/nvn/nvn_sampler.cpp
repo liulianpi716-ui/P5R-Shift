@@ -14,6 +14,7 @@
 #endif
 
 #include "nvn_pipeline.h"
+#include "gpu_compat.h"
 
 namespace nx::nvn {
 
@@ -26,7 +27,8 @@ VkSamplerAddressMode vk_wrap(uint32_t w) {  // NVN: 0 clamp, 1 repeat, 2 mirror 
         case 1: return VK_SAMPLER_ADDRESS_MODE_REPEAT;
         case 2:
         case 3:
-        case 4: return VK_SAMPLER_ADDRESS_MODE_MIRROR_CLAMP_TO_EDGE;
+        case 4: return vk_mirror_clamp() ? VK_SAMPLER_ADDRESS_MODE_MIRROR_CLAMP_TO_EDGE
+                                         : VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
         case 5: return VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER;
         case 6: return VK_SAMPLER_ADDRESS_MODE_MIRRORED_REPEAT;
         default: return VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
@@ -102,13 +104,15 @@ VkSampler sampler_for(const SamplerInfo& s, bool shadow, bool biased) {
     // Graphics quality (the P5R launcher's preset): NX_LOD_BIAS=<f> is added to the bias of mipmapped samplers (a
     // smaller mip: less texture bandwidth, softer surfaces) of the 3D draws only (`biased`: the draw tests depth): the
     // 2D ones (menus, HUD) keep their sharpness.
-    ci.mipLodBias = s.lod_bias + (m >= 2 && biased ? lod_bias_add : 0.0f);
+    const auto& limits = vk_limits();
+    ci.mipLodBias = compat::lod_bias(s.lod_bias + (m >= 2 && biased ? lod_bias_add : 0.0f), limits.maxSamplerLodBias);
     // Games pass lod_min -1000 ("no limit"); Metal wants lodMinClamp >= 0, and a negative one made the glyph
     // sampler return 0 (all text invisible).
     ci.minLod = m <= 1 ? 0.0f : std::max(0.0f, s.lod_min);
     ci.maxLod = m <= 1 ? 0.25f : std::max(ci.minLod, s.lod_max);  // no mipmapping: level 0 only
     // NX_MAX_ANISO=<n>: anisotropic filtering at most n taps (1: off). Refreshed on relaunch via sampler_refresh_config().
-    ci.maxAnisotropy = std::min(s.max_anisotropy, aniso_cap);
+    ci.maxAnisotropy = compat::anisotropy(std::min(s.max_anisotropy, aniso_cap),
+                                          vk_features().samplerAnisotropy, limits.maxSamplerAnisotropy);
     ci.anisotropyEnable = ci.maxAnisotropy > 1.0f;
     ci.compareEnable = shadow;
     ci.compareOp = shadow ? vk_compare(s.compare_func) : VK_COMPARE_OP_ALWAYS;

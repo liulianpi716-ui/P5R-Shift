@@ -148,7 +148,8 @@ bool staging_candidate(uint64_t size) {
 // NX_STAGING_RING=1: always the ring, as before (bisecting).
 Upload texture_stage(uint64_t size) {
     static const bool ring_only = std::getenv("NX_STAGING_RING") != nullptr;
-    if (!ring_only && staging_candidate(size) && staging_wanted(size)) return staging_alloc(size);
+    if ((!ring_only && staging_candidate(size) && staging_wanted(size)) || (ring_only && size > upload_capacity()))
+        return staging_alloc(size);
     return upload_alloc(size, 16);
 }
 
@@ -254,6 +255,10 @@ void upload_texture(VkCommandBuffer cb, const Texture& t, GpuImage& img, uint64_
             y0 = std::min(rows, lo / t.stride), y1 = std::min(rows, (hi + t.stride - 1) / t.stride);
         if (y1 <= y0) return;
         Upload u = texture_stage((y1 - y0) * img.width * 4);  // the 2048x8192 glyph atlas: 64 MB at its first upload
+        if (!u.ptr) {
+            img.uploaded = false;
+            return;
+        }
         for (uint64_t y = y0; y < y1; y++) {
             const uint8_t* s = src + y * t.stride;
             uint32_t* d = reinterpret_cast<uint32_t*>(u.ptr + (y - y0) * img.width * 4);
@@ -291,6 +296,10 @@ void upload_texture(VkCommandBuffer cb, const Texture& t, GpuImage& img, uint64_
             uint64_t texels = std::min<uint64_t>(img.width, t.stride / 4);
             staged = n * img.width * 8;
             u = texture_stage(staged);
+            if (!u.ptr) {
+                img.uploaded = false;
+                return;
+            }
             std::memset(u.ptr, 0, staged);
             for (uint64_t y = 0; y < have; y++) widen_r11g11b10(src + y * t.stride, u.ptr + y * img.width * 8, texels);
         } else {
@@ -303,6 +312,10 @@ void upload_texture(VkCommandBuffer cb, const Texture& t, GpuImage& img, uint64_
             }
             staged = uint64_t(t.stride) * (y1 - y0) * layers;
             u = texture_stage(staged);
+            if (!u.ptr) {
+                img.uploaded = false;
+                return;
+            }
             plat::fast_memcpy(u.ptr, reinterpret_cast<const uint8_t*>(t.memory) + y0 * t.stride, staged);
             r.bufferRowLength = t.stride / bytes * bw;
         }
@@ -325,7 +338,10 @@ void upload_texture(VkCommandBuffer cb, const Texture& t, GpuImage& img, uint64_
         uint64_t total = 0;
         for (const auto& l : levels) total += uint64_t(l.width) * l.height * slices * tb;
         Upload u = texture_stage(total);
-        if (!u.ptr) return;
+        if (!u.ptr) {
+            img.uploaded = false;
+            return;
+        }
         uint64_t at = 0;
         for (uint32_t k = 0; k < levels.size(); k++) {
             bc_decode(t.format, linear.data() + levels[k].offset, levels[k].width, levels[k].height, slices, u.ptr + at, nullptr, rgba);
@@ -348,6 +364,10 @@ void upload_texture(VkCommandBuffer cb, const Texture& t, GpuImage& img, uint64_
     // Widened, every offset in the linear buffer doubles (level offsets are multiples of the 4-byte texel).
     uint64_t scale = widen ? 2 : 1;
     Upload u = texture_stage(linear.size() * scale);
+    if (!u.ptr) {
+        img.uploaded = false;
+        return;
+    }
     if (widen)
         widen_r11g11b10(linear.data(), u.ptr, linear.size() / 4);
     else
@@ -388,21 +408,26 @@ bool upload_region(VkCommandBuffer cb, const Texture& t, GpuImage& img, uint32_t
         const bool rgba = t.format == 0x44 && img.format == VK_FORMAT_R8G8B8A8_UNORM;
         uint32_t tb = rgba ? 4 : bc_decoded_bytes(t.format);
         u = texture_stage(uint64_t(w) * h * d * tb);
+        if (!u.ptr) return false;
         bc_decode(t.format, src, w, h, d, u.ptr, nullptr, rgba);
         texel_w = texel_h = 1;
     } else if (astc_decoded(t.format)) {
         u = texture_stage(uint64_t(w) * h * d * 4);
+        if (!u.ptr) return false;
         astc_decode_image(src, w, h, d, bw, bh, t.format >= 0x87, u.ptr);
         texel_w = texel_h = 1;
     } else if (widen) {
         u = texture_stage(blocks * 8);
+        if (!u.ptr) return false;
         widen_r11g11b10(src, u.ptr, blocks);
     } else if (img.alpha_from_r) {  // R8 -> RGBA8 (255, 255, 255, R)
         u = texture_stage(blocks * 4);
+        if (!u.ptr) return false;
         uint32_t* out = reinterpret_cast<uint32_t*>(u.ptr);
         for (uint64_t k = 0; k < blocks; k++) out[k] = 0x00FFFFFFu | (uint32_t(src[k]) << 24);
     } else if (host_bytes == bytes) {
         u = texture_stage(blocks * bytes);
+        if (!u.ptr) return false;
         plat::fast_memcpy(u.ptr, src, blocks * bytes);
     } else {
         static std::set<uint32_t> logged;

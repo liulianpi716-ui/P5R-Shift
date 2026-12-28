@@ -1309,14 +1309,8 @@ bool bc_host_decode(uint32_t nvn_format) {
     if (k == kNone) return false;
     static const bool force = std::getenv("NX_FORCE_BC_DECODE") != nullptr;
     if (force) return true;
-    if (!vk_features().textureCompressionBC) return true;
-    VkFormat vk = vk_format(nvn_format);
-    if (vk != VK_FORMAT_UNDEFINED && vk_physical() && vk::p_vkGetPhysicalDeviceFormatProperties) {
-        VkFormatProperties fp{};
-        vk::p_vkGetPhysicalDeviceFormatProperties(vk_physical(), vk, &fp);
-        if (!(fp.optimalTilingFeatures & VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT)) return true;
-    }
-    return false;
+    // kind() accepts exactly the BC range 0x41..0x50.
+    return !(vk_bc_native_mask() & (1u << (nvn_format - 0x41)));
 }
 
 static bool bc_astc_enabled() {

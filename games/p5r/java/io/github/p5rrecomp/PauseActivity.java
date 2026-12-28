@@ -162,6 +162,7 @@ public final class PauseActivity extends Activity {
     }
 
     boolean visible(Launcher.Option o) {
+        if (o.key.startsWith("NX_TOUCH_ACTION_") && !TouchDeck.TOUCH.equals(TouchDeck.active(config))) return false;
         switch (o.key) {
             case "language": case "NX_P5R_SKIP_INTRO": case CHEATS: return selectedCategory == 4;
             case "NX_DISABLE_BLOOM": case "NX_NO_CROWD": return selectedCategory == 2;
@@ -479,6 +480,7 @@ public final class PauseActivity extends Activity {
         }
         original.put(CHEATS, value);
         config.put(CHEATS, value);
+        if (cheatEntry != null) cheatEntry.setBackground(keyFace(cheatsEnabled()));
         refreshCategories();
         return true;
     }
@@ -572,8 +574,16 @@ public final class PauseActivity extends Activity {
             LinearLayout.LayoutParams params = new LinearLayout.LayoutParams(-1, dp(selectedCategory == 3 || selectedCategory == 1 ? 51 : 63));
 
             rows.addView(row, params);
-            if ("NX_CAMERA_SENSITIVITY".equals(choice.key)) refreshWheel();
+            if ("NX_CAMERA_SENSITIVITY".equals(choice.key) || "NX_TOUCH_CAMERA_SENS".equals(choice.key)) refreshWheel();
         }
+        if (selectedCategory == 4) {
+            Button logs = actionButton(t("EXPORTAR", "EXPORT LOGS"), false);
+            logs.setOnClickListener(v -> Launcher.exportGameLogs(this, original));
+            actionRow(rows, t("Registros de depuración", "Debug Logs"), logs);
+        }
+        Button reset = actionButton(t("Restaurar valores", "Restore defaults"), false);
+        reset.setOnClickListener(v -> Launcher.confirmPageReset(this, this::resetPage));
+        actionRow(rows, t("Página actual", "Current page"), reset);
         refreshLayout();
         optionScroll.addView(rows);
         settingsPanel.addView(optionScroll, new LinearLayout.LayoutParams(
@@ -679,16 +689,11 @@ public final class PauseActivity extends Activity {
     }
 
     Button cheatEntry;
-    void updateCheatEntry() {
-        cheatEntry.setBackground(keyFace(cheatsEnabled()));
-    }
-
     void addCheatEntry(LinearLayout rows) {
-        cheatEntry=actionButton(t("Entrar","Enter"),false);
+        cheatEntry=actionButton(t("Entrar","Enter"), cheatsEnabled());
         cheatEntry.setFocusableInTouchMode(false);
         actionRow(rows,t("Trucos","Cheats"),cheatEntry);
         rows.getChildAt(rows.getChildCount()-1).setOnClickListener(v->cheatEntry.performClick());
-        updateCheatEntry();
         cheatEntry.setOnClickListener(v -> {
             if (cheatsEnabled()) openCheats();
             else P5Views.showPickerDialog(this,t("¿Activar trucos?","Enable Cheat Mode?"),
@@ -710,7 +715,7 @@ public final class PauseActivity extends Activity {
         String[] labels = {t("Automático","Automatic"),"Switch","Xbox","PS4","PS5",t("Teclado","Keyboard")};
         for (InputDevice device : devices) {
             String title = t("Tipo de mando","Controller Type");
-            Button pick = actionButton(labels[ControllerStyles.preference(this,device)+1]+" ▾",false);
+            Button pick = actionButton(labels[ControllerStyles.preference(this,device)+1]+" ▾", false);
             pick.setOnClickListener(v -> P5Views.showPickerDialog(this,device == null ? title : device.getName(),
                     labels,ControllerStyles.preference(this,device)+1, index -> {
                         ControllerStyles.save(this,device,index-1);
@@ -737,23 +742,62 @@ public final class PauseActivity extends Activity {
         row.setGravity(Gravity.CENTER_VERTICAL);
         TextView label = text(t("Posición de controles táctiles", "On-Screen Controls Layout"), Color.BLACK, 20, true);
         row.addView(label, new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1));
-        Button edit = actionButton(t("EDITAR", "EDIT LAYOUT"), false);
+        Button edit = actionButton(t("EDITAR", "EDIT LAYOUT"), true);
         edit.setOnClickListener(v -> {
             if (!controllerMode()) P5Feedback.confirm(this);
-            edit.postDelayed(() -> startActivity(new Intent(this, ControlsEditor.class)
-                    .putExtra("use_game_frame", true)), 85);
+            edit.postDelayed(() -> startActivityForResult(new Intent(this, ControlsEditor.class)
+                    .putExtra("edit_deck", TouchDeck.active(config))
+                    .putExtra("camera_mode",config.get("NX_CAMERA_MODE")).putExtra("use_game_frame", true), EDIT_LAYOUT), 85);
         });
         register(edit);
         row.addView(edit, new LinearLayout.LayoutParams(dp(170), dp(40)));
         rows.addView(row, new LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(52)));
     }
 
+    private static final int EDIT_LAYOUT = 101;
+    private static native void refreshTouchLayout();
+
+    private static boolean layoutKey(String key) {
+        return key.equals("NX_P5R_PAD_STYLE") || key.equals("NX_DECK_ID") || key.startsWith("NX_DECK_NAME_")
+                || key.equals("NX_TOUCH_LAYOUT") || key.startsWith("NX_TOUCH_LAYOUT_") || key.startsWith("NX_CAMERA_WHEEL_");
+    }
+
+    @Override protected void onActivityResult(int request, int result, Intent data) {
+        super.onActivityResult(request, result, data);
+        if (request != EDIT_LAYOUT || result != RESULT_OK) return;
+        Map<String,String> disk = Launcher.readConfig(new File(Launcher.dataDir(), "config.txt"));
+        // Keep unrelated edits pending, including changes to camera mode.
+        config.keySet().removeIf(PauseActivity::layoutKey);
+        original.keySet().removeIf(PauseActivity::layoutKey);
+        for (Map.Entry<String,String> entry : disk.entrySet()) {
+            if (!layoutKey(entry.getKey())) continue;
+            config.put(entry.getKey(), entry.getValue());
+            original.put(entry.getKey(), entry.getValue());
+        }
+        applyLayout();
+        showCategory();
+        saveButton.refreshLabel();
+    }
+
+    private void applyLayout() {
+        String id = TouchDeck.active(config);
+        String wheel = "NX_CAMERA_WHEEL_" + id;
+        updateRuntimeOption("NX_DECK_ID", id);
+        updateRuntimeOption("NX_P5R_PAD_STYLE", PadStyle.current(config));
+        updateRuntimeOption(wheel, config.getOrDefault(wheel, ""));
+        updateRuntimeOption("NX_TOUCH_LAYOUT", config.getOrDefault("NX_TOUCH_LAYOUT", ""));
+        refreshTouchLayout();
+    }
+
     boolean restartsOnLaunch(Launcher.Option choice) {
         String key = choice.key;
         return !(CHEATS.equals(key) || "NX_GAMEPAD_LAYOUT".equals(key) || "NX_SHOW_FPS".equals(key)
-                || key.startsWith("NX_TOUCH_") || "NX_STICK_SENSITIVITY".equals(key)
-                || "NX_CAMERA_SENSITIVITY".equals(key) || "NX_FPS_CAP".equals(key)
-                || "GRAPHICS".equals(key));
+                || "NX_P5R_PAD_STYLE".equals(key) || key.startsWith("NX_TOUCH_") || "NX_STICK_SENSITIVITY".equals(key)
+                || "NX_CAMERA_SENSITIVITY".equals(key) || "NX_CAMERA_MODE".equals(key) || "NX_FPS_CAP".equals(key)
+                || "GRAPHICS".equals(key) || "NX_MAX_ANISO".equals(key)
+                || "NX_SHADOWS".equals(key) || "NX_DISABLE_BLOOM".equals(key)
+                || "NX_FXAA".equals(key) || "NX_COLOR_PROFILE".equals(key)
+                || key.startsWith("SHARPEN_") || "NX_STRETCH".equals(key));
     }
 
     int currentChoiceIndex(Launcher.Option choice) {
@@ -860,7 +904,7 @@ public final class PauseActivity extends Activity {
 
     View optionControl(Launcher.Option choice) {
         if ("NX_P5R_PAD_STYLE".equals(choice.key)) {
-            Button b = actionButton(TouchDeck.displayName(config, TouchDeck.active(config)) + " ▾",false);
+            Button b = actionButton(TouchDeck.displayName(config, TouchDeck.active(config)) + " ▾", false);
             b.setOnClickListener(v -> {
                 List<String> ids = TouchDeck.ids(config);
                 String[] names = new String[ids.size()];
@@ -868,10 +912,10 @@ public final class PauseActivity extends Activity {
                 P5Views.showPickerDialog(this,t(choice.es,choice.en),names,ids.indexOf(TouchDeck.active(config)),i -> {
                     try {
                         TouchDeck.load(config, ids.get(i)).save(config);
-                        b.setText(names[i] + " ▾");
+                        showCategory();
                         saveButton.refreshLabel();
                     } catch (IllegalArgumentException e) { Toast.makeText(this,"布局数据无效",Toast.LENGTH_SHORT).show(); }
-                }, choice.values.length);
+                }, 1 + choice.values.length);
             });
             return b;
         }
@@ -910,15 +954,40 @@ public final class PauseActivity extends Activity {
         boolean enabled = "float".equals(mode) || "fixed".equals(mode);
         wheel.setEnabled(enabled);
         ((View)wheel.getParent()).setAlpha(enabled ? 1f : 0.4f);
+        View touch = optionButtons.get("NX_TOUCH_CAMERA_SENS");
+        if (touch != null) {
+            touch.setEnabled(!enabled);
+            ((View)touch.getParent()).setAlpha(enabled ? 0.4f : 1f);
+        }
+    }
+
+    private void resetPage() {
+        if (selectedCategory == 4 && cheatsEnabled() && !setCheatMode("0")) return;
+        for (Launcher.Option choice : choices) {
+            if (!visible(choice) || CHEATS.equals(choice.key)) continue;
+            if ("NX_P5R_PAD_STYLE".equals(choice.key)) {
+                TouchDeck.preset("xbox", false).save(config);
+            } else {
+                applyChoice(choice, choice.defaultPick);
+            }
+        }
+        if (selectedCategory == 5) ControllerStyles.resetVisible(this);
+        showCategory();
+        saveButton.refreshLabel();
     }
 
     void selectChoice(Launcher.Option choice, int index) {
-        if ("NX_CAMERA_SENSITIVITY".equals(choice.key) && !optionButtons.get(choice.key).isEnabled()) return;
+        if (("NX_CAMERA_SENSITIVITY".equals(choice.key) || "NX_TOUCH_CAMERA_SENS".equals(choice.key))
+                && !optionButtons.get(choice.key).isEnabled()) return;
         if (index == currentChoiceIndex(choice)) return;
         if (CHEATS.equals(choice.key) && !setCheatMode(choice.values[index])) {
             refreshValue(choice);
             return;
         }
+        applyChoice(choice, index);
+    }
+
+    private void applyChoice(Launcher.Option choice, int index) {
         config.put(choice.key, choice.values[index]);
         if ("NX_CAMERA_MODE".equals(choice.key)) refreshWheel();
         if (choice.key.startsWith("SHARPEN_")) {
@@ -926,7 +995,6 @@ public final class PauseActivity extends Activity {
                 config.put("SHARPEN_MODE","1".equals(config.get("NX_FSR"))?"fsr":"1".equals(config.get("NX_CAS"))?"cas":"off");
             Launcher.applySharpening(config);
         }
-        if (CHEATS.equals(choice.key)) updateCheatEntry();
         if ("NX_ULTRAWIDE".equals(choice.key) && "1".equals(config.get(choice.key))) {
             config.put("NX_STRETCH", "0");
         } else if ("NX_STRETCH".equals(choice.key) && "1".equals(config.get(choice.key))) {
@@ -967,9 +1035,26 @@ public final class PauseActivity extends Activity {
 
     void saveSettings(boolean leave) {
         if (!original.equals(config) && !persist()) return;
+        // Legacy aliases may still be active in the native environment.
+        if (!java.util.Objects.equals(original.get("NX_TOUCH_HIDE"), config.get("NX_TOUCH_HIDE"))) {
+            updateRuntimeOption("NX_TOUCH_SHOW", config.getOrDefault("NX_TOUCH_SHOW","1"));
+            updateRuntimeOption("NX_TOUCH_OPACITY", config.getOrDefault("NX_TOUCH_OPACITY","100"));
+        }
+        boolean sharpenChanged = false;
         for (Launcher.Option choice : choices) {
             if (java.util.Objects.equals(original.get(choice.key), config.get(choice.key))) continue;
+            if (choice.key.startsWith("SHARPEN_")) { sharpenChanged = true; continue; }
             if (!restartsOnLaunch(choice)) applyRuntimeOption(choice.key);
+        }
+        for (String key : new String[]{"NX_DECK_ID", "NX_TOUCH_LAYOUT", "NX_P5R_PAD_STYLE", "NX_TOUCH_SIZE"}) {
+            if (!java.util.Objects.equals(original.get(key), config.get(key))) {
+                applyLayout();
+                break;
+            }
+        }
+        if (sharpenChanged) {
+            for (String key : new String[]{"NX_CAS", "NX_FSR", "NX_CAS_STRENGTH", "NX_FSR_SHARP"})
+                updateRuntimeOption(key, config.get(key));
         }
         original.clear();
         original.putAll(config);
@@ -989,6 +1074,7 @@ public final class PauseActivity extends Activity {
         for (Map.Entry<String,String> e : disk.entrySet())
             if (java.util.Objects.equals(original.get(e.getKey()),config.get(e.getKey())))
                 config.put(e.getKey(),e.getValue());
+        TouchDeck.setHidden(config, "1".equals(config.get("NX_TOUCH_HIDE")));
         boolean hasResolution = config.containsKey("RESOLUTION");
         if (hasResolution) Launcher.applyResolutionConfig(config);
         boolean saved = (!hasResolution || Launcher.syncNative3DBootConfig(config))
@@ -1131,24 +1217,20 @@ public final class PauseActivity extends Activity {
 
     @Override public void onBackPressed() { activate(back); }
 
-    Button actionButton(String label, boolean selected) {
+    Button actionButton(String label, boolean red) {
         Button b = new Button(this);
         b.setText(label);
         b.setAllCaps(false);
-        b.setTextColor(selected ? Color.BLACK : WHITE);
+        b.setTextColor(WHITE);
         b.setTextSize(android.util.TypedValue.COMPLEX_UNIT_PX, dp(16));
         b.setTypeface(P5Theme.condensedBold());
         b.setMinHeight(dp(48));
         b.setPadding(dp(16), 0, dp(16), 0);
         b.setFocusable(true);
         b.setFocusableInTouchMode(true);
-        b.setBackground(menuButtonBackground(selected));
+        b.setBackground(keyFace(red));
         b.setTag(new P5Feedback.Press(b));
         return b;
-    }
-
-    android.graphics.drawable.Drawable menuButtonBackground(boolean selected) {
-        return selected ? slab(WHITE, true) : keyFace(false);
     }
 
     android.graphics.drawable.Drawable slab(int color, boolean sticker) {

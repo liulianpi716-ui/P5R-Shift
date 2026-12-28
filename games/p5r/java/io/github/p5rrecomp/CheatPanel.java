@@ -110,8 +110,8 @@ final class CheatPanel {
         if (!root.children.isEmpty()) return;
         JSONArray items = load(""+root.group);
         if (root.group==3) {
-            for (int i:new int[]{0,9}) {
-                Node part=new Node(i==0?"姓":"名",3);
+            for (int i:new int[]{0,9,19}) {
+                Node part=new Node(i==0?"主角姓":i==9?"主角名":"怪盗团名称",3);
                 part.row=items.optJSONArray(i);
                 root.children.put(part.name,part);
             }
@@ -278,6 +278,7 @@ final class CheatPanel {
 
     // Keep the cached display name in its original regional order and separator.
     private boolean saveName(int id,byte[] old,byte[] next) {
+        if (id==26) return Arrays.equals(next,field(id,old,next));
         byte[] other=field(id==7?16:7,null,null), full=field(25,null,null);
         if (other==null || full==null) return false;
         byte[] replacement=null;
@@ -305,7 +306,8 @@ final class CheatPanel {
             this.page=page;
             this.node=node;
             this.path=path;
-            key=node.name.toLowerCase(Locale.ROOT).replace(" ","");
+            String aliases=node.group==3 && node.row==null ? " 主角姓名 修改名字" : "";
+            key=node.name.toLowerCase(Locale.ROOT).replace(" ","")+aliases;
         }
     }
     private EditText query;
@@ -776,8 +778,8 @@ final class CheatPanel {
             if (!a.cheatsEnabled() || editing!=line || line.input!=input) return;
             String value = input.getText().toString().trim();
             if (name) {
-                byte[] next=codec.encode(value);
-                if (next==null) { input.setError("请填写 1 至 8 个游戏支持的字符"); return; }
+                byte[] next=codec.encode(value,len);
+                if (next==null) { input.setError("请填写 1 至 "+(len/2)+" 个游戏支持的字符"); return; }
                 if (!value.equals(shown) && !saveName(id,old,next)) {
                     input.setError("姓名数据不匹配，请读档后再试");
                     return;

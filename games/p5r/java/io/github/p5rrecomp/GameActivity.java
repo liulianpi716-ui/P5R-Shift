@@ -8,14 +8,49 @@ import android.view.KeyEvent;
 /** Native game window that routes Android Back to the in-game pause overlay. */
 public final class GameActivity extends NativeActivity implements android.hardware.input.InputManager.InputDeviceListener {
     private static native void markBookmarkPoint();
+    private static native void setGuideMode(int mode);
     private static native int[] mouseCursorPixels();
     private static native void nativeControllerRemoved(int id);
     private android.widget.PopupWindow settingsButton;
+    private TouchActions actions;
+    private ButtonSkin buttonSkin;
+    private String skinId = "";
+    private SkinOverlay skinOverlay;
+    private float actionScale;
+    private boolean eyeToggle, runToggle, actionSound;
+
+    private void dismissActions() {
+        if (actions != null) actions.dismiss();
+        actions = null;
+    }
     private android.graphics.Bitmap settingsIcon;
     private boolean pauseScreenOpening;
     private static native void hideDeckForCopy(boolean hide);
+    private static native String touchReport();
+    private String configuredTouch;
+    private boolean testPad;
+    private java.util.Map<String,String> touchConfig() {
+        java.util.Map<String,String> saved = Launcher.readConfig(new java.io.File(Launcher.dataDir(), "config.txt"));
+        return testPad ? TouchDeck.testPad(saved) : saved;
+    }
+    private final Runnable captureTouch = () -> {
+        if (!hasWindowFocus() || isFinishing() || isDestroyed()) return;
+        String report = System.currentTimeMillis()+" testPad="+testPad+" "+configuredTouch+" alpha="+this.overlayAlpha
+                +" surface="+getWindow().getDecorView().getWidth()+"x"+getWindow().getDecorView().getHeight()
+                +" gearAlpha="+this.gearAlpha+" actionsCreated="+(actions!=null)
+                +" gear="+(settingsButton!=null && settingsButton.isShowing() && this.gearAlpha>0)
+                +" actionWindows="+(actions==null ? 0 : actions.visibleWindows())
+                +" skinWindow="+(skinOverlay!=null)+" androidButtons="+(skinOverlay==null ? 0 : skinOverlay.drawnButtons)
+                +" "+touchReport();
+        String mode = testPad ? "test" : "normal";
+        String build = LocalDiagnostics.build(this);
+        getSharedPreferences("touch-report",MODE_PRIVATE).edit()
+                .putString("build",build).putString("snapshot",report)
+                .putString(mode+"Build",build).putString(mode,report).apply();
+    };
     private android.view.Surface gameSurface;
     static android.graphics.Bitmap editorFrame;
+    static int editorPage = -1;
     private final android.os.Handler ui = new android.os.Handler(android.os.Looper.getMainLooper());
     private int copyId;
 
@@ -44,10 +79,22 @@ public final class GameActivity extends NativeActivity implements android.hardwa
 
     @Override protected void onCreate(Bundle state) {
         Launcher.initDataDir(this);
+        LocalDiagnostics.enter(this,"game");
         int scene = getIntent().getIntExtra("p5r_scene_test", 0);
+        testPad = getIntent().getBooleanExtra("p5r_test_pad", false);
         bookmarkMode = scene == 11 || scene == 12 || scene == 13;
-        boolean isolatedSaveMode = bookmarkMode || scene == 101 || scene == 150;
+        boolean isolatedSaveMode = bookmarkMode || scene == 14 || scene == 101 || scene == 150;
         try {
+            // The native thread starts in super.onCreate. Give it the same normalized settings
+            // as the UI, including on direct launches and when reusing the process.
+            java.util.Map<String,String> touch = touchConfig();
+            for (String key : new String[]{"NX_TOUCH_LAYOUT","NX_DECK_ID","NX_P5R_PAD_STYLE","NX_TOUCH_SIZE","NX_TOUCH_IDLE_DIM","NX_TOUCH_MIRROR"}) {
+                if (touch.containsKey(key)) android.system.Os.setenv(key,touch.get(key),true);
+                else android.system.Os.unsetenv(key);
+            }
+            android.system.Os.setenv("NX_TOUCH_SHOW", touch.getOrDefault("NX_TOUCH_SHOW", "1"), true);
+            android.system.Os.setenv("NX_TOUCH_HIDE", touch.getOrDefault("NX_TOUCH_HIDE", "0"), true);
+            android.system.Os.setenv("NX_TOUCH_OPACITY", touch.getOrDefault("NX_TOUCH_OPACITY", "85"), true);
             android.system.Os.setenv("NX_P5R_TOUCH_SLOP",
                     Integer.toString(android.view.ViewConfiguration.get(this).getScaledTouchSlop()), true);
             android.system.Os.setenv("P5R_SCENE_TEST", Integer.toString(scene), true);
@@ -74,7 +121,57 @@ public final class GameActivity extends NativeActivity implements android.hardwa
         ((android.hardware.input.InputManager) getSystemService(INPUT_SERVICE)).registerInputDeviceListener(this, null);
     }
 
+    private android.app.AlertDialog gameKeyboard;
+    private static native void finishGameKeyboard(String value);
+
+    // Called on the UI thread for the game's system keyboard request.
+    public void showGameKeyboard(String title, String initial, int min, int max) {
+        if (isFinishing() || isDestroyed()) { finishGameKeyboard(null); return; }
+        android.widget.EditText input = new android.widget.EditText(this);
+        input.setSingleLine();
+        input.setInputType(android.text.InputType.TYPE_CLASS_TEXT);
+        input.setImeOptions(android.view.inputmethod.EditorInfo.IME_ACTION_DONE |
+                android.view.inputmethod.EditorInfo.IME_FLAG_NO_EXTRACT_UI);
+        input.setText(initial);
+        input.selectAll();
+        int pad = Math.round(24 * getResources().getDisplayMetrics().density);
+        android.app.AlertDialog dialog = new android.app.AlertDialog.Builder(this)
+                .setTitle(title.isEmpty() ? "输入文字" : title)
+                .setNegativeButton(android.R.string.cancel,null)
+                .setPositiveButton(android.R.string.ok,null).create();
+        dialog.setView(input,pad,0,pad,0);
+        gameKeyboard = dialog;
+        dialog.setOnDismissListener(d -> {
+            if (gameKeyboard == dialog) {
+                gameKeyboard = null;
+                finishGameKeyboard(null);
+            }
+        });
+        dialog.getWindow().setSoftInputMode(android.view.WindowManager.LayoutParams.SOFT_INPUT_STATE_ALWAYS_VISIBLE |
+                android.view.WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE);
+        input.requestFocus();
+        dialog.show();
+        android.widget.Button ok = dialog.getButton(android.app.AlertDialog.BUTTON_POSITIVE);
+        ok.setOnClickListener(v -> {
+            String value = input.getText().toString().trim();
+            if (value.length() < Math.max(1,min) || value.length() > max) {
+                input.setError("请输入 "+Math.max(1,min)+" 至 "+max+" 个字符");
+                return;
+            }
+            gameKeyboard = null;
+            dialog.dismiss();
+            finishGameKeyboard(value);
+        });
+        input.setOnEditorActionListener((v,action,event) -> {
+            if (action != android.view.inputmethod.EditorInfo.IME_ACTION_DONE) return false;
+            ok.performClick();
+            return true;
+        });
+    }
+
     @Override protected void onDestroy() {
+        dismissSkin();
+        if (gameKeyboard != null) gameKeyboard.dismiss();
         ++copyId;
         ui.removeCallbacksAndMessages(null);
         hideDeckForCopy(false);
@@ -88,15 +185,43 @@ public final class GameActivity extends NativeActivity implements android.hardwa
 
     private void updateDisplayMode() {
         // Some Android builds cap the activity at 60 Hz despite a 120 Hz Surface request.
-        java.util.Map<String, String> config = Launcher.readConfig(new java.io.File(Launcher.dataDir(), "config.txt"));
-        TouchDeck.Key gear = ControlsEditor.gear(this, TouchDeck.active(config));
+        java.util.Map<String, String> config = touchConfig();
+        TouchDeck.Key gear = testPad ? ControlsEditor.defaultGear("xbox") : ControlsEditor.gear(this, TouchDeck.active(config));
         float scale = 1;
         try { scale = Math.max(50, Math.min(160, Integer.parseInt(config.get("NX_TOUCH_SIZE")))) / 100f; }
         catch (NumberFormatException ignored) {}
+        actionScale = TouchDeck.TOUCH.equals(TouchDeck.active(config)) ? Math.min(1.18f, scale) : 0;
+        String selected = !testPad && actionScale == 0 ? SkinManager.selected(this) : "";
+        boolean standard = selected.isEmpty() && TouchDeck.androidPad(config);
+        if (standard) selected = "standard-" + TouchDeck.active(config);
+        if (!skinId.equals(selected)) {
+            skinId = selected;
+            buttonSkin = standard ? ButtonSkin.standard(this, TouchDeck.active(config))
+                    : selected.isEmpty() ? null : ButtonSkin.active(this);
+        }
+        eyeToggle = !"0".equals(config.get("NX_TOUCH_ACTION_EYE"));
+        runToggle = !"0".equals(config.get("NX_TOUCH_ACTION_RUN"));
+        actionSound = !"0".equals(config.get("NX_TOUCH_ACTION_SOUND"));
+        String guide = actionScale > 0 ? config.get("NX_TOUCH_ACTION_GUIDE") : null;
+        setGuideMode("2".equals(guide) ? 2 : "1".equals(guide) ? 1 : 0);
         gearX = gear.x;
         gearY = gear.y;
         gearSize = 2 * gear.r * scale;
         gearAlpha = gear.alpha;
+        // A recreated Activity may not receive another native alpha event until the next touch.
+        String show = config.get("NX_TOUCH_SHOW");
+        touchEnabled = !"0".equals(show);
+        touchHidden = "1".equals(config.get("NX_TOUCH_HIDE"));
+        String deck = TouchDeck.active(config);
+        String layout = config.getOrDefault("NX_TOUCH_LAYOUT","");
+        configuredTouch = "deck="+(deck.startsWith("user_") ? "custom" : deck)
+                +" deckMatches="+layout.equals(config.getOrDefault("NX_TOUCH_LAYOUT_"+deck,layout))
+                +" enabled="+touchEnabled+" hidden="+touchHidden;
+        if (!touchEnabled || touchHidden) setTouchOverlayAlpha(0);
+        else if (overlayAlpha == 0) {
+            try { overlayAlpha = Math.max(10, Math.min(100, Integer.parseInt(config.get("NX_TOUCH_OPACITY")))); }
+            catch (NumberFormatException ignored) { overlayAlpha = 85; }
+        }
         if (settingsButton != null) {
             android.view.View root = getWindow().getDecorView();
             int size = Math.round(root.getHeight()*gearSize);
@@ -104,7 +229,7 @@ public final class GameActivity extends NativeActivity implements android.hardwa
             settingsButton.getContentView().setAlpha(overlayAlpha*gearAlpha/10000f);
         }
         String fpsCap = config.get("NX_FPS_CAP");
-        if (("90".equals(fpsCap) || "120".equals(fpsCap)) && !config.containsKey("NX_WINDOW_HZ")) {
+        if ("120".equals(fpsCap) && !config.containsKey("NX_WINDOW_HZ")) {
             android.view.Display display = getWindowManager().getDefaultDisplay();
             android.view.Display.Mode current = display.getMode();
             android.view.Display.Mode best = current;
@@ -112,9 +237,7 @@ public final class GameActivity extends NativeActivity implements android.hardwa
                 float hz = mode.getRefreshRate();
                 if (mode.getPhysicalWidth() != current.getPhysicalWidth()
                         || mode.getPhysicalHeight() != current.getPhysicalHeight()) continue;
-                if ("90".equals(fpsCap) && Math.abs(hz - 90.0f) < 0.5f) { best = mode; break; }
-                else if (hz > best.getRefreshRate() && hz <= 120.5f
-                        && (!"90".equals(fpsCap) || hz > 119.5f)) best = mode;
+                if (hz > best.getRefreshRate() && hz <= 120.5f) best = mode;
             }
             if (best.getRefreshRate() > 60.5f) {
                 android.view.WindowManager.LayoutParams attrs = getWindow().getAttributes();
@@ -140,12 +263,17 @@ public final class GameActivity extends NativeActivity implements android.hardwa
         getWindow().getDecorView().post(this::showSettingsButton);
     }
 
+    private boolean touchEnabled, touchHidden;
     private int overlayAlpha, gearAlpha = 100;
     private float gearX=.5f, gearY=.112f, gearSize=.102f;
 
     public void setTouchOverlayAlpha(int percent) {
+        if (!touchEnabled || touchHidden) percent = 0;
         overlayAlpha = percent;
+        if (actions != null) actions.alpha(percent);
         if (percent == 0) {
+            dismissSkin();
+            if (!touchEnabled) dismissActions();
             if (settingsButton != null) settingsButton.dismiss();
             settingsButton = null;
         } else if (settingsButton != null) {
@@ -154,9 +282,18 @@ public final class GameActivity extends NativeActivity implements android.hardwa
     }
 
     private void showSettingsButton() {
-        if (overlayAlpha == 0) return;
+        if (!touchEnabled) return;
         android.view.View root = getWindow().getDecorView();
-        if (settingsButton != null || isFinishing() || !root.isAttachedToWindow() || !hasWindowFocus()) return;
+        if (isFinishing() || isDestroyed() || !root.isAttachedToWindow() || !hasWindowFocus()) return;
+        if (actionScale > 0 && actions == null && root.getHeight() > 0 && !pauseScreenOpening) {
+            actions = new TouchActions(root, actionScale, eyeToggle, runToggle, actionSound);
+            actions.alpha(overlayAlpha);
+        }
+        // Action windows receive touches even at zero alpha. The skin and gear are visual overlays.
+        if (overlayAlpha == 0) return;
+        if (actionScale == 0 && buttonSkin != null && skinOverlay == null && root.getWidth()>0 && root.getHeight()>0)
+            skinOverlay = new SkinOverlay(root, buttonSkin);
+        if (settingsButton != null && settingsButton.isShowing()) return;
         int size = Math.round(root.getHeight() * gearSize);
         if (size <= 0) return;
         android.widget.ImageButton button = new android.widget.ImageButton(this);
@@ -186,9 +323,23 @@ public final class GameActivity extends NativeActivity implements android.hardwa
                 Math.round(root.getWidth()*gearX)-size/2, Math.round(root.getHeight()*gearY)-size/2);
     }
 
+    private void dismissSkin() {
+        if (skinOverlay != null) skinOverlay.close();
+        skinOverlay = null;
+    }
+
+    @Override protected void onPause() {
+        dismissSkin();
+        dismissActions();
+        super.onPause();
+    }
+
     @Override public void onWindowFocusChanged(boolean focused) {
         super.onWindowFocusChanged(focused);
-        if (focused) showSettingsButton();
+        ui.removeCallbacks(captureTouch);
+        if (focused) ui.postDelayed(captureTouch,4000);
+        if (focused) getWindow().getDecorView().post(this::showSettingsButton);
+        else dismissActions();
     }
 
     // Called on the Android UI thread when switching between camera and menu input.
@@ -224,7 +375,9 @@ public final class GameActivity extends NativeActivity implements android.hardwa
 
     private void openPauseScreen() {
         if (pauseScreenOpening || isFinishing()) return;
+        captureTouch.run(); // before hiding the deck for the layout preview
         pauseScreenOpening = true;
+        editorPage = actionScale > 0 ? TouchActions.currentPage() : -1;
         // The deck is composited into the game surface. Let clean frames reach
         // the swapchain during the normal gear press animation.
         hideDeckForCopy(true);

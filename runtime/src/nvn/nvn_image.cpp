@@ -469,9 +469,14 @@ GpuImage* image_of(uint64_t guest) {
     VkMemoryAllocateInfo ai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
     ai.allocationSize = req.size;
     ai.memoryTypeIndex = memory_type(req.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
-    if (!check(p_vkAllocateMemory(vk_device(), &ai, nullptr, &img->memory), "vkAllocateMemory")) return nullptr;
-    image_allocation_record(*img, req.size);
-    p_vkBindImageMemory(vk_device(), img->image, img->memory, 0);
+    auto discard = [&]() -> GpuImage* {
+        p_vkDestroyImage(vk_device(), img->image, nullptr);
+        if (img->memory) p_vkFreeMemory(vk_device(), img->memory, nullptr);
+        return nullptr;
+    };
+    if (!check(allocate_gpu_memory(ai, img->memory), "vkAllocateMemory") ||
+        !check(p_vkBindImageMemory(vk_device(), img->image, img->memory, 0), "vkBindImageMemory"))
+        return discard();
     constexpr VkComponentSwizzle kSwizzle[] = {VK_COMPONENT_SWIZZLE_ZERO, VK_COMPONENT_SWIZZLE_ONE, VK_COMPONENT_SWIZZLE_R,
                                                VK_COMPONENT_SWIZZLE_G,    VK_COMPONENT_SWIZZLE_B,   VK_COMPONENT_SWIZZLE_A};
     img->swizzle = {kSwizzle[t->swizzle[0]], kSwizzle[t->swizzle[1]], kSwizzle[t->swizzle[2]], kSwizzle[t->swizzle[3]]};
@@ -482,7 +487,8 @@ GpuImage* image_of(uint64_t guest) {
     // A sampled depth/stencil view reads depth.
     vi.subresourceRange = {aspect == 3 ? VkImageAspectFlags(VK_IMAGE_ASPECT_DEPTH_BIT) : img->aspect, 0, img->levels, 0,
                            img->layers};
-    check(p_vkCreateImageView(vk_device(), &vi, nullptr, &img->view), "vkCreateImageView");
+    if (!check(p_vkCreateImageView(vk_device(), &vi, nullptr, &img->view), "vkCreateImageView")) return discard();
+    image_allocation_record(*img, req.size);
     static uint64_t created = 0;
     if (g_trace || ++created % 1000 == 0)  // a sample of what keeps being created
         log("nvn/vk: image %llu for texture %llx (memory %llx): %ux%u x%u layers, %u levels, target %u format %#x -> %d",

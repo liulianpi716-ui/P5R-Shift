@@ -53,6 +53,7 @@ public class ImportActivity extends Activity {
     @Override
     protected void onCreate(Bundle state) {
         Launcher.initDataDir(this);
+        LocalDiagnostics.enter(this,"import");
         super.onCreate(state);
         getWindow().addFlags(WindowManager.LayoutParams.FLAG_FULLSCREEN | WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
         if (Build.VERSION.SDK_INT >= 28) {
@@ -234,9 +235,10 @@ public class ImportActivity extends Activity {
                 if (!running) return;
                 int[] p = Importer.progress();
                 int phase = p[0], done = p[1], total = Math.max(1, p[2]);
-                // the bar: opening 0-5 %, extracting 5-25 %, translating 25-98 %, finishing to 100 %
                 double share = (double) Math.min(done, total) / total;
-                int value = phase <= 1 ? 20 : phase == 2 ? 50 + (int) (200 * share) : phase == 3 ? 250 + (int) (730 * share) : 990;
+                int value = phase <= 1 ? 20 : phase == 2 ? 50 + (int) (200 * share)
+                        : phase == 3 ? 250 + (int) ((p[3] != 0 ? 550 : 740) * share)
+                        : phase == 4 ? 800 + (int) (190 * share) : 990;
                 bar.setProgress(value);
                 if (phase == 2)
                     status.setText(Lang.f("Extrayendo los shaders del juego (%d de %d)…", "Extracting the game's shaders (%d of %d)…",
@@ -245,7 +247,11 @@ public class ImportActivity extends Activity {
                     status.setText(Lang.f("Traduciendo los shaders (%d de %d)…", "Translating the shaders (%d of %d)…", done,
                             total));
                 else if (phase == 4)
-                    status.setText(t("Terminando…", "Finishing…"));
+                    status.setText(p[2] == 0 ? t("Contando archivos…", "Counting old shader files…")
+                            : Lang.f("Limpiando caché antigua (%d de %d)…", "Cleaning old shader cache (%d of %d)…",
+                                    done, total));
+                else if (phase == 6)
+                    status.setText(t("Limpiando archivos temporales…", "Cleaning temporary files…"));
                 ui.postDelayed(this, 500);
             }
         }, 500);

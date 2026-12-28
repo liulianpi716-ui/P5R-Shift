@@ -21,6 +21,7 @@
 #include <vector>
 
 #include "nvn_vk.h"
+#include "gpu_compat.h"
 #include "platform.h"
 
 #include <nx/game.h>
@@ -64,14 +65,10 @@ struct PresentOrigin { uint32_t id = 0; uint64_t origin = 0; };
 PresentOrigin g_present_origins[64];
 std::atomic<uint64_t> g_picture_latency{0};  // ns, smoothed
 bool g_dynamic_rendering = true;  // vkCmdBeginRendering (core 1.3); else render pass objects
-// NX_IMAGE_FORMAT_LIST_GUARD=1: on a device that cannot legally use VkImageFormatListCreateInfo
-// (no core 1.2 on both the app and physical device, and VK_KHR_image_format_list not actually enabled),
-// omit the list from paired RGBA8/BGRA8 colour images (nvn_image.cpp). Default off: original behaviour.
-bool g_imgfmt_guard = false;   // the experimental switch was on
-bool g_imgfmt_enabled = false; // VK_KHR_image_format_list is in dexts (the real enabled list)
-bool g_imgfmt_advertised = false;  // ... and in dext (the driver's list)
-bool g_imgfmt_usable = false;  // core 1.2 (app AND physical) or enabled
-bool g_imgfmt_omit = false;    // guard && !usable
+// Decided once on successful device creation, before any textures or samplers are made.
+bool g_imgfmt_omit = false;
+bool g_mirror_clamp = false;
+uint32_t g_bc_native = 0;
 bool g_integrated = false;
 bool g_require_sg32 = false;  // compute pipelines are made with a required subgroup size of 32 (Maxwell's warp)  // the chosen GPU is an integrated one (unified memory, the GPU is the long side)
 VkPhysicalDeviceProperties g_device_props{};
@@ -85,7 +82,7 @@ VkBuffer g_upload = VK_NULL_HANDLE;
 VkDeviceMemory g_upload_memory = VK_NULL_HANDLE;
 uint8_t* g_upload_ptr = nullptr;
 uint64_t g_upload_size = 0, g_upload_used = 0;
-void make_upload_buffer(uint64_t size);
+VkResult make_upload_buffer(uint64_t size);
 
 // Commands the Hades bridge intercepts are not in the generated table: ours are loaded here.
 PFN_vkEnumerateInstanceExtensionProperties p_enum_instance_ext = nullptr;
@@ -170,7 +167,7 @@ bool init() {
     VkPhysicalDeviceProperties props{};
     p_vkGetPhysicalDeviceProperties(g_physical, &props);
     g_device_props = props;
-    if (is_xclipse()) log("nvn/vk: Samsung Xclipse GPU detected (forcing CPU BC texture decode for compatibility)");
+    if (is_xclipse()) log("nvn/vk: Samsung Xclipse GPU detected");
     if (is_mali()) log("nvn/vk: ARM Mali GPU detected");
     if (is_adreno_8xx()) log("nvn/vk: Qualcomm Adreno 8xx GPU detected (disabling chunked submits to avoid battle hang)");
     if (is_powervr()) log("nvn/vk: PowerVR GPU detected (pipelines with an unused colour slot skip the pipeline cache)");
@@ -216,7 +213,10 @@ bool init() {
     p_vkEnumerateDeviceExtensionProperties(g_physical, nullptr, &n, nullptr);
     std::vector<VkExtensionProperties> dext(n);
     p_vkEnumerateDeviceExtensionProperties(g_physical, nullptr, &n, dext.data());
-    // Capability query only. No shading-rate state or image quality changes are enabled here.
+    if (props.apiVersion < VK_API_VERSION_1_1 || !has_extension(dext, VK_KHR_SWAPCHAIN_EXTENSION_NAME)) {
+        write_gpu_report(props, dext, "Vulkan 1.1 + VK_KHR_swapchain required", VK_ERROR_INCOMPATIBLE_DRIVER);
+        return false;
+    }
     const char* rate_caps_env = std::getenv("NX_SHADING_RATE_CAPS");
     if (plat::kDiagnostics && rate_caps_env && rate_caps_env[0] == '1') {
         const bool ext = has_extension(dext, VK_KHR_FRAGMENT_SHADING_RATE_EXTENSION_NAME);
@@ -350,8 +350,22 @@ bool init() {
             VK_API_VERSION_MINOR(props.apiVersion));
     g_features = features.features;
     // NX_ASTC_DECODE=1|linear|srgb: the CPU decoder even where the GPU has ASTC (to compare the two on one GPU).
-    set_astc_native(g_features.textureCompressionASTC_LDR);
-    log("nvn/vk: ASTC %s", astc_native() ? "native" : "decoded to RGBA8 at upload (no textureCompressionASTC_LDR)");
+    // These are the usages requested by nvn_image. Cache the decision per NVN format, not per draw.
+    auto compressed = [&](VkFormat format, bool feature) {
+        if (!feature) return false;
+        VkFormatProperties fp{};
+        p_vkGetPhysicalDeviceFormatProperties(g_physical, format, &fp);
+        constexpr auto required = VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT | VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT |
+                                  VK_FORMAT_FEATURE_TRANSFER_SRC_BIT | VK_FORMAT_FEATURE_TRANSFER_DST_BIT;
+        return compat::texture(feature, fp.optimalTilingFeatures, required);
+    };
+    for (uint32_t f = 0x41; f <= 0x50; ++f)
+        if (compressed(vk_format(f), g_features.textureCompressionBC)) g_bc_native |= 1u << (f - 0x41);
+    bool astc_ok = g_features.textureCompressionASTC_LDR;
+    for (int fmt = VK_FORMAT_ASTC_4x4_UNORM_BLOCK; astc_ok && fmt <= VK_FORMAT_ASTC_12x12_SRGB_BLOCK; ++fmt)
+        astc_ok = compressed(VkFormat(fmt), true);
+    set_astc_native(astc_ok);
+    log("nvn/vk: ASTC %s", astc_native() ? "native" : "decoded to RGBA8 at upload");
     log("nvn/vk: depthClamp %u, depthBiasClamp %u, depthBounds %u, depth clip control %u (extension %u)",
         g_features.depthClamp, g_features.depthBiasClamp, g_features.depthBounds, g_depth_clip_control,
         has_extension(dext, "VK_EXT_depth_clip_control") ? 1u : 0u);
@@ -428,29 +442,62 @@ bool init() {
     VkDeviceCreateInfo dci{VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO};
     dci.queueCreateInfoCount = 1;
     dci.pQueueCreateInfos = &qci;
-    dci.enabledExtensionCount = uint32_t(dexts.size());
-    dci.ppEnabledExtensionNames = dexts.data();
-    dci.pNext = &features;
-    if (!check(p_create_device(g_physical, &dci, nullptr, &g_device), "vkCreateDevice")) return false;
-    p_vkGetDeviceQueue(g_device, g_family, 0, &g_queue);
-    {
-        // GPT 36: record advertised vs enabled for the image format list extension, and decide once
-        // whether this device may chain VkImageFormatListCreateInfo. Computed only on this successful
-        // creation path; never a per-image query or a function-local cache.
-        static const char* const kFmtListExt = "VK_KHR_image_format_list";
-        const char* e = std::getenv("NX_IMAGE_FORMAT_LIST_GUARD");
-        g_imgfmt_guard = e && std::strcmp(e, "1") == 0;
-        g_imgfmt_advertised = has_extension(dext, kFmtListExt);
-        g_imgfmt_enabled = std::any_of(dexts.begin(), dexts.end(), [](const char* s) { return std::strcmp(s, kFmtListExt) == 0; });
-        const bool core12 = app.apiVersion >= VK_API_VERSION_1_2 && props.apiVersion >= VK_API_VERSION_1_2;
-        g_imgfmt_usable = core12 || g_imgfmt_enabled;
-        g_imgfmt_omit = g_imgfmt_guard && !g_imgfmt_usable;
-        log("nvn/vk: image format list: app %u.%u phys %u.%u advertised %d enabled %d guard %d usable %d omit %d",
-            VK_API_VERSION_MAJOR(app.apiVersion), VK_API_VERSION_MINOR(app.apiVersion),
-            VK_API_VERSION_MAJOR(props.apiVersion), VK_API_VERSION_MINOR(props.apiVersion),
-            g_imgfmt_advertised ? 1 : 0, g_imgfmt_enabled ? 1 : 0, g_imgfmt_guard ? 1 : 0,
-            g_imgfmt_usable ? 1 : 0, g_imgfmt_omit ? 1 : 0);
+    const bool core12 = app.apiVersion >= VK_API_VERSION_1_2 && props.apiVersion >= VK_API_VERSION_1_2;
+    const auto list_mode = compat::format_list(core12, has_extension(dext, VK_KHR_IMAGE_FORMAT_LIST_EXTENSION_NAME));
+    const bool mirror_ext = has_extension(dext, VK_KHR_SAMPLER_MIRROR_CLAMP_TO_EDGE_EXTENSION_NAME);
+    const size_t original_count = dexts.size();
+    const bool list_ext = list_mode == compat::Mode::extension;
+
+    // Mirror clamp remains optional in 1.2 when its extension is not advertised.
+    VkPhysicalDeviceVulkan12Features mirror{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES};
+    bool mirror_core = false;
+    if (core12 && !mirror_ext) {
+        VkPhysicalDeviceFeatures2 q{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2};
+        q.pNext = &mirror;
+        p_vkGetPhysicalDeviceFeatures2(g_physical, &q);
+        if (mirror.samplerMirrorClampToEdge && (!indirect_count || mirror.drawIndirectCount)) {
+            mirror = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES};
+            mirror.samplerMirrorClampToEdge = VK_TRUE;
+            // VUID-VkDeviceCreateInfo-ppEnabledExtensionNames-02831 when KHR_draw_indirect_count is enabled.
+            mirror.drawIndirectCount = indirect_count;
+            mirror_core = true;
+        }
     }
+    dci.pNext = &features;
+    auto create = [&](bool list, bool clamp) {
+        dexts.resize(original_count);
+        if (list) dexts.push_back(VK_KHR_IMAGE_FORMAT_LIST_EXTENSION_NAME);
+        if (clamp && mirror_ext) dexts.push_back(VK_KHR_SAMPLER_MIRROR_CLAMP_TO_EDGE_EXTENSION_NAME);
+        *tail = clamp && mirror_core ? &mirror : nullptr;
+        dci.enabledExtensionCount = uint32_t(dexts.size());
+        dci.ppEnabledExtensionNames = dexts.data();
+        VkResult rc = p_create_device(g_physical, &dci, nullptr, &g_device);
+        if (rc == VK_SUCCESS) {
+            g_mirror_clamp = clamp;
+            g_imgfmt_omit = !core12 && !list;
+        }
+        return rc;
+    };
+    auto rejected = [](VkResult rc) {
+        return rc == VK_ERROR_EXTENSION_NOT_PRESENT || rc == VK_ERROR_FEATURE_NOT_PRESENT;
+    };
+    const bool clamp = mirror_ext || mirror_core;
+    VkResult result = create(list_ext, clamp);
+    if (rejected(result) && (list_ext || clamp)) {
+        log("nvn/vk: optional device capability rejected (%d), isolating extension", int(result));
+        if (list_ext && clamp) {
+            result = create(true, false);
+            if (rejected(result)) result = create(false, true);
+        }
+        if (rejected(result)) result = create(false, false);
+    }
+    if (!check(result, "vkCreateDevice")) {
+        write_gpu_report(props, dext, "vkCreateDevice", result);
+        return false;
+    }
+    p_vkGetDeviceQueue(g_device, g_family, 0, &g_queue);
+    log("nvn/vk: image format list: %s, mirror clamp: %d",
+        g_imgfmt_omit ? "unavailable" : core12 ? "core" : "extension", int(g_mirror_clamp));
     auto gdpa = reinterpret_cast<PFN_vkGetDeviceProcAddr>(
         reinterpret_cast<PFN_vkGetInstanceProcAddr>(g_gipa)(g_instance, "vkGetDeviceProcAddr"));
     if (gdpa)
@@ -596,7 +643,18 @@ bool init() {
         if (const char* e = std::getenv("NX_UPLOAD_RING_MB"))  // config.txt; 16..1024
             if (long v = std::atol(e); v >= 16 && v <= 1024) ring_mb = uint64_t(v);
         log("nvn/vk: upload ring %llu MB", (unsigned long long)ring_mb);
-        make_upload_buffer(ring_mb << 20);
+        for (;;) {
+            VkResult r = make_upload_buffer(ring_mb << 20);
+            if (r == VK_SUCCESS) break;
+            log("nvn/vk: upload ring %llu MB failed (%d)", (unsigned long long)ring_mb, int(r));
+            if (!async_gpu() || ring_mb <= 16 || (r != VK_ERROR_OUT_OF_DEVICE_MEMORY &&
+                r != VK_ERROR_OUT_OF_HOST_MEMORY && r != VK_ERROR_MEMORY_MAP_FAILED)) {
+                write_gpu_report(props, dext, "upload ring", r);
+                return false;
+            }
+            ring_mb = std::max<uint64_t>(16, ring_mb / 2);
+            log("nvn/vk: retry upload ring %llu MB", (unsigned long long)ring_mb);
+        }
     }
     if (async_gpu())
         frame_init(g_pool, g_family, g_upload, g_upload_ptr, g_upload_size);  // the upload buffer: the slots' ring
@@ -605,6 +663,7 @@ bool init() {
     log("nvn/vk: %s (vendor %#x, driver %#x), Vulkan %u.%u, queue family %u", props.deviceName,
         props.vendorID, props.driverVersion, VK_API_VERSION_MAJOR(props.apiVersion),
         VK_API_VERSION_MINOR(props.apiVersion), g_family);
+    write_gpu_report(props, dext, "ready", VK_SUCCESS);
     g_failed = false;
     g_ready = true;
     return true;
@@ -750,6 +809,9 @@ bool vk_depth_clip_control() { return g_depth_clip_control; }
 bool vk_indirect_count() { return g_indirect_count; }
 bool vk_list_restart() { return g_list_restart; }
 bool vk_dynamic_rendering() { return g_dynamic_rendering; }
+uint32_t vk_bc_native_mask() { return g_bc_native; }
+bool vk_mirror_clamp() { return g_mirror_clamp; }
+const VkPhysicalDeviceLimits& vk_limits() { return g_device_props.limits; }
 bool vk_omit_image_format_list() { return g_imgfmt_omit; }
 const VkPhysicalDeviceFeatures& vk_features() { return g_features; }
 const DynamicStateCaps& vk_dynamic_caps() { return g_dyn_caps; }
@@ -799,6 +861,8 @@ uint32_t memory_type(uint32_t bits, VkMemoryPropertyFlags want) {
         if ((bits >> k) & 1 && (g_memory.memoryTypes[k].propertyFlags & want) == want) return k;
     return 0;
 }
+
+uint64_t upload_capacity() { return g_upload_size; }
 
 Upload upload_alloc(uint64_t size, uint64_t align) {
     if (async_gpu()) return frame_upload_alloc(size, align);
@@ -850,22 +914,32 @@ VkDescriptorPool make_descriptor_pool() {
 
 namespace {
 
-void make_upload_buffer(uint64_t size) {
+VkResult make_upload_buffer(uint64_t size) {
     VkBufferCreateInfo bi{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
     bi.size = size;
     bi.usage = kUploadUsage;
-    p_vkCreateBuffer(g_device, &bi, nullptr, &g_upload);
+    VkResult result = p_vkCreateBuffer(g_device, &bi, nullptr, &g_upload);
+    if (result != VK_SUCCESS) return result;
     VkMemoryRequirements req{};
     p_vkGetBufferMemoryRequirements(g_device, g_upload, &req);
     VkMemoryAllocateInfo ai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
     ai.allocationSize = req.size;
     ai.memoryTypeIndex = upload_memory_type(req.memoryTypeBits);  // nvn_caps.cpp (NX_RING_CACHED)
-    p_vkAllocateMemory(g_device, &ai, nullptr, &g_upload_memory);
-    p_vkBindBufferMemory(g_device, g_upload, g_upload_memory, 0);
+    result = p_vkAllocateMemory(g_device, &ai, nullptr, &g_upload_memory);
+    if (result != VK_SUCCESS) g_upload_memory = VK_NULL_HANDLE;
+    else result = p_vkBindBufferMemory(g_device, g_upload, g_upload_memory, 0);
     void* p = nullptr;
-    p_vkMapMemory(g_device, g_upload_memory, 0, VK_WHOLE_SIZE, 0, &p);
+    if (result == VK_SUCCESS) result = p_vkMapMemory(g_device, g_upload_memory, 0, VK_WHOLE_SIZE, 0, &p);
+    if (result != VK_SUCCESS) {
+        p_vkDestroyBuffer(g_device, g_upload, nullptr);
+        if (g_upload_memory) p_vkFreeMemory(g_device, g_upload_memory, nullptr);
+        g_upload = VK_NULL_HANDLE;
+        g_upload_memory = VK_NULL_HANDLE;
+        return result;
+    }
     g_upload_ptr = static_cast<uint8_t*>(p);
     g_upload_size = size;
+    return VK_SUCCESS;
 }
 
 bool g_cb_replay = false;  // synchronous: what g_cb holds (NX_GPU_PROFILE=3 counts presents apart)
@@ -1191,6 +1265,9 @@ void gpu_present(uint64_t texture, const int32_t* crop, uint64_t origin_ns) {
     }
     const uint64_t frame_id = replay_frame_id();
     bool drawn = src && present_pass_record(g_cb, *src, crop, index, frame_id);  // nvn_present.cpp: leaves dst PRESENT_SRC
+#if defined(__ANDROID__) && defined(NX_P5R)
+    if (!drawn) plat::record_touch_frame(false, false, 0);
+#endif
     if (src && !drawn) transition(g_cb, *src, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
     if (!drawn) transition(g_cb, dst, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
     if (src && !drawn) {

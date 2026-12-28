@@ -124,6 +124,19 @@ int env_int(const char* name, int fallback) {
     return e && *e ? std::atoi(e) : fallback;
 }
 
+// Button pointers are shared by input and drawing under the Android input lock.
+static unsigned layout_revision = 0;
+template<class Build>
+const auto& layout_value(Build build) {
+    static auto value = build();
+    static unsigned seen = layout_revision;
+    if (seen != layout_revision) {
+        value = build();
+        seen = layout_revision;
+    }
+    return value;
+}
+
 #ifdef NX_P5R
 struct Deck {
     StickZone zone;
@@ -131,7 +144,7 @@ struct Deck {
     TouchButton stick{};
 };
 const Deck& deck() {
-    static const Deck saved = []() -> Deck {
+    return layout_value([]() -> Deck {
         const char* text = std::getenv("NX_TOUCH_LAYOUT");
         if (!text || (std::strncmp(text, "v6|", 3) && std::strncmp(text, "v7|", 3))) return {};
         const char* start = std::strchr(text+3, '|');
@@ -177,22 +190,24 @@ const Deck& deck() {
             if (end==std::string::npos) break;
             pos=end+1;
         }
+        // A stale stick-only layout must never suppress a standard controller.
+        const char* id = std::getenv("NX_DECK_ID");
+        if (d.keys.empty() && d.stick.r && (!id || std::strcmp(id,"touch"))) return {};
         return d;
-    }();
-    return saved;
+    });
 }
 #endif
 
 // The layout as the launcher set it (config.txt, which becomes the environment): NX_TOUCH_LAYOUT replaces the positions
-// and radii of the named buttons, NX_TOUCH_SIZE (50..160, percent) scales every radius. Read once.
+// and radii of the named buttons, NX_TOUCH_SIZE (50..160, percent) scales every radius.
 const std::vector<TouchButton>& buttons() {
-    static const std::vector<TouchButton> v = [] {
+    return layout_value([] {
         std::vector<TouchButton> out;
         const Layout* l = layout();
         if (!l) return out;
         const float scale = float(std::clamp(env_int("NX_TOUCH_SIZE", 100), 50, 160)) / 100.0f;
 #ifdef NX_P5R
-        if (!std::strcmp(l->game,"p5r") && !deck().keys.empty()) {
+        if (!std::strcmp(l->game,"p5r") && (stick_only_layout() || !deck().keys.empty())) {
             out=deck().keys;
             for (auto& b : out) b.r *= scale;
             return out;
@@ -223,8 +238,7 @@ const std::vector<TouchButton>& buttons() {
         }
 #endif
         return out;
-    }();
-    return v;
+    });
 }
 
 }  // namespace
@@ -240,14 +254,32 @@ static int pad_style(const char* value, int fallback) {
     }
     return fallback;
 }
-int touch_prompt_style() {
-    static const int style = []() -> int {
-        const char* e = std::getenv("NX_P5R_PAD_STYLE");
-        if (std::strcmp(game::kInfo.id, "p5r")) return SwitchPad;
-        if (!e || !*e) return std::getenv("NX_TOUCH_LAYOUT") ? SwitchPad : XboxPad;
-        return pad_style(e, SwitchPad);
-    }();
+static int configured_style() {
+    const char* e = std::getenv("NX_P5R_PAD_STYLE");
+    if (std::strcmp(game::kInfo.id, "p5r")) return SwitchPad;
+    if (!e || !*e) return std::getenv("NX_TOUCH_LAYOUT") ? SwitchPad : XboxPad;
+    return pad_style(e, SwitchPad);
+}
+// Prompt queries also run outside the input lock.
+static std::atomic<int>& layout_style() {
+    static std::atomic<int> style{configured_style()};
     return style;
+}
+static bool configured_custom() {
+    const char* id = std::getenv("NX_DECK_ID");
+    return !std::strcmp(game::kInfo.id, "p5r") && id && !std::strncmp(id, "user_", 5);
+}
+static std::atomic<bool>& custom_layout() {
+    static std::atomic<bool> custom{configured_custom()};
+    return custom;
+}
+void refresh_touch_layout() {
+    ++layout_revision;
+    layout_style().store(configured_style());
+    custom_layout().store(configured_custom());
+}
+int touch_prompt_style() {
+    return layout_style().load(std::memory_order_relaxed);
 }
 const uint8_t* touch_icons(unsigned page) {
 #ifdef NX_P5R
@@ -260,10 +292,7 @@ const uint8_t* touch_icons(unsigned page) {
 int prompt_input_style() {
     const int style = input_style.load(std::memory_order_relaxed);
     // Custom decks keep their own geometry and physical key sources.
-    static const bool custom = [] {
-        const char* id = std::getenv("NX_DECK_ID");
-        return !std::strcmp(game::kInfo.id, "p5r") && id && !std::strncmp(id, "user_", 5);
-    }();
+    const bool custom = custom_layout().load(std::memory_order_relaxed);
     static const int fixed = !std::strcmp(game::kInfo.id, "p5r")
         ? pad_style(std::getenv("NX_P5R_PROMPT_STYLE"), -1) : -1;
     return resolve_prompt(style, touch_prompt_style(), custom, fixed);
@@ -315,7 +344,7 @@ void touch_stick_rest(float& x, float& y, float& r) {
     struct Rest {
         float x, y, r;
     };
-    static const Rest rest = [] {
+    const Rest& rest = layout_value([] {
         const Layout* l = layout();
         Rest v{l ? l->stick_x : 0.15f, l ? l->stick_y : 0.72f, kStickRing};
         if (touch_mirrored()) v.x = 1 - v.x;
@@ -325,12 +354,36 @@ void touch_stick_rest(float& x, float& y, float& r) {
         if (b.r) v = {b.x,b.y,b.r*float(std::clamp(env_int("NX_TOUCH_SIZE",100),50,160))/100};
 #endif
         return v;
-    }();
+    });
     x = rest.x, y = rest.y, r = rest.r;
 #ifdef NX_P5R
     if (touch_prompt_style() == Keycaps && !deck().stick.r) r = 0;
 #else
     if (touch_prompt_style() == Keycaps) r = 0;
+#endif
+}
+
+// Translate just the three touch actions, leaving the native profile and physical pad untouched.
+static std::atomic<uint64_t> action_mapping{kZL | (uint64_t(kZR) << 16) | (uint64_t(kY) << 32)};
+void set_touch_action_masks(unsigned eye, unsigned run, unsigned assist) {
+    auto button = [](unsigned mask, uint64_t fallback) -> uint64_t {
+        // Native action mask bits in ascending order (GameActions.KEYS).
+        constexpr uint64_t pad[] = {kMinus,kStickL,kStickR,kPlus,kUp,kRight,kDown,kLeft,
+                                    kZL,kZR,kL,kR,kX,kA,kB,kY};
+        for (unsigned i = 0; i < 16; ++i) if (mask == (1u << i)) return pad[i];
+        return fallback;
+    };
+    action_mapping.store(button(eye,kZL) | (button(run,kZR) << 16) | (button(assist,kY) << 32));
+}
+uint64_t touch_action_button(unsigned action) {
+    return (action_mapping.load() >> (16 * action)) & 0xffff;
+}
+
+bool stick_only_layout() {
+#ifdef NX_P5R
+    return deck().stick.r > 0 && deck().keys.empty();
+#else
+    return false;
 #endif
 }
 

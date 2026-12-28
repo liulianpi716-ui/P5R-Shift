@@ -12,6 +12,7 @@
 #include <memory>
 #include <mutex>
 #include <string>
+#include <string_view>
 #include <unordered_map>
 #include <vector>
 
@@ -27,6 +28,10 @@
 #include "game_image.h"
 #include "platform.h"
 #include "users.h"
+#if defined(NX_P5R)
+#include "crowd.h"
+#include "patch_overlay.h"
+#endif
 
 namespace fs = std::filesystem;
 
@@ -117,6 +122,9 @@ struct File {
     uint64_t handle = 0;
     const nxi::GameImage::Entry* entry = nullptr;  // a RomFS file of the game image (f is null)
     const std::string* virt = nullptr;             // an in-memory virtual file (add_virtual_file; f is null)
+#if defined(NX_P5R)
+    std::shared_ptr<p5r_patch::Overlay> patch;
+#endif
     File(FILE* file, std::string p) : f(file), path(std::move(p)) {}
     File(const nxi::GameImage::Entry* e, std::string p) : f(nullptr), path(std::move(p)), entry(e) {}
     File(const std::string* v, std::string p) : f(nullptr), path(std::move(p)), virt(v) {}
@@ -304,7 +312,32 @@ fs::path find_case_insensitive(const fs::path& base, const std::string& rel) {
     return current;
 }
 
+#if defined(NX_P5R)
+std::shared_ptr<p5r_patch::Overlay> g_patch;
+bool patch_path(const std::string& path) {
+    constexpr std::string_view target = "cpk/patch1.cpk";
+    return path.size() == target.size() && std::equal(path.begin(), path.end(), target.begin(),
+            [](unsigned char a, char b) { return std::tolower(a) == b; });
+}
+bool managed_patch(const std::string& guest) {
+    if (!g_patch || !g_patch->size) return false;
+    auto colon = guest.find(':');
+    if (colon == std::string::npos) return false;
+    auto mount = guest.substr(0, colon);
+    if (mount != "rom" && !g_image_mounts.count(mount)) return false;
+    return patch_path(game_image_path(guest.substr(colon + 1)));
+}
+#endif
+
 void scan_mods() {
+#if defined(NX_P5R)
+    g_patch.reset();
+    auto patch = std::make_shared<p5r_patch::Overlay>();
+    if (patch->load(utf8(data_root()))) {
+        log("fs: PATCH1 overlay: %zu sources, %zu ranges", patch->files.size(), patch->ranges.size());
+        g_patch = std::move(patch);
+    }
+#endif
     g_mod_roots.clear();
     std::error_code ec;
     fs::path root = data_root() / "mods";
@@ -406,6 +439,10 @@ fs::path mod_file(const std::string& rel) {
     if (g_mod_roots.empty() || rel.empty() || !safe_rel(rel)) return {};
     std::error_code ec;
     for (auto it = g_mod_roots.rbegin(); it != g_mod_roots.rend(); ++it) {
+#if defined(NX_P5R)
+        if (g_patch && patch_path(rel) &&
+            *it == data_root() / "mods/translation/romfs") continue;
+#endif
         fs::path p = *it / fs::u8path(rel);
         if (fs::is_regular_file(p, ec)) return p;
         fs::path ci = find_case_insensitive(*it, rel);
@@ -492,7 +529,7 @@ fs::path save_dir_of(uint64_t uid_addr) {
     const char* dir = std::getenv("P5R_BOOKMARK_DIR");
     const bool casino_test = scene && !std::strcmp(scene, "150");
     if (casino_test || (plat::kDiagnostics && scene && (!std::strcmp(scene, "11") ||
-        !std::strcmp(scene, "12") || !std::strcmp(scene, "13") || !std::strcmp(scene, "101")))) {
+        !std::strcmp(scene, "12") || !std::strcmp(scene, "13") || !std::strcmp(scene, "14") || !std::strcmp(scene, "101")))) {
         if (!dir || !*dir) return {};
         fs::path base = fs::u8path(dir);
         std::string path(dir);
@@ -633,7 +670,11 @@ void GetEntryType(CPU& c) {  // (DirectoryEntryType* out, path)
     std::lock_guard lk(g_fs);
     std::string guest = cstr(c.x[1]);
     fs::path p = resolve(guest);
-    if (find_virtual(p) || find_virtual_str(guest)) {
+    if (find_virtual(p) || find_virtual_str(guest)
+#if defined(NX_P5R)
+        || managed_patch(guest)
+#endif
+    ) {
         st<uint32_t>(c.x[0], 1);
         c.x[0] = kOk;
         return;
@@ -688,6 +729,17 @@ void OpenFile(CPU& c) {  // (FileHandle* out, path, int mode: 1 read, 2 write, 4
         c.x[0] = kOk;
         return;
     }
+#if defined(NX_P5R)
+    if (managed_patch(guest)) {
+        uint64_t h = g_next++;
+        auto file = std::make_shared<File>(static_cast<FILE*>(nullptr), guest);
+        file->patch = g_patch;
+        g_files[h] = std::move(file);
+        st<uint64_t>(c.x[0], h);
+        c.x[0] = kOk;
+        return;
+    }
+#endif
     if (std::string rel; image_rel(guest, rel)) {  // the game image's RomFS: read only
         if (fs::path mp = mod_file(rel); !mp.empty()) {  // a mod's file replaces (or adds to) the game's
             if (FILE* f = plat::fopen_utf8(utf8(mp), "rb")) {
@@ -761,6 +813,13 @@ void GetFileSize(CPU& c) {  // (s64* out, FileHandle)
         c.x[0] = kTargetNotFound;
         return;
     }
+#if defined(NX_P5R)
+    if (file->patch) {
+        st<int64_t>(c.x[0], int64_t(file->patch->size));
+        c.x[0] = kOk;
+        return;
+    }
+#endif
     if (file->virt) {
         st<int64_t>(c.x[0], int64_t(file->virt->size()));
         c.x[0] = kOk;
@@ -782,6 +841,9 @@ void GetFileSize(CPU& c) {  // (s64* out, FileHandle)
 }
 
 uint64_t read_at(const File& file, int64_t off, uint64_t buf, uint64_t size) {
+#if defined(NX_P5R)
+    if (file.patch) return file.patch->read(uint64_t(off), reinterpret_cast<void*>(buf), size);
+#endif
     if (file.virt) {
         if (off < 0 || uint64_t(off) >= file.virt->size()) return 0;
         uint64_t avail = file.virt->size() - uint64_t(off);
@@ -792,6 +854,23 @@ uint64_t read_at(const File& file, int64_t off, uint64_t buf, uint64_t size) {
     uint64_t t0 = plat::monotonic_ns();
     uint64_t n = file.entry ? game_image()->read(*file.entry, uint64_t(off), reinterpret_cast<void*>(buf), size)
                             : plat::read_at(file.f, off, reinterpret_cast<void*>(buf), size);
+#if defined(NX_P5R)
+    constexpr uint64_t begin = p5r_crowd::offset, end = begin + p5r_crowd::packed_size;
+    if (file.entry && uint64_t(off) < end && uint64_t(off) + n > begin &&
+        file.entry == game_image()->find("CPK/ALL_ASIA.CPK")) {
+        static const auto crowd = [&] {
+            const char* mode = std::getenv("NX_NO_CROWD");
+            if (!mode || (mode[0] != '1' && std::strcmp(mode, "true") != 0)) return std::vector<uint8_t>{};
+            auto data = p5r_crowd::prepare(*file.entry);
+            log("fs: background crowd override %s", data.empty() ? "skipped" : "ready");
+            return data;
+        }();
+        if (!crowd.empty()) {
+            uint64_t first = std::max(uint64_t(off), begin), last = std::min(uint64_t(off) + n, end);
+            std::memcpy(reinterpret_cast<char*>(buf) + (first - off), crowd.data() + (first - begin), last - first);
+        }
+    }
+#endif
     if (!file.system_scope.empty()) {
         log("p5r system read: %s scope=%s off=%lld requested=%llu actual=%llu buffer=%llx", file.path.c_str(),
             file.system_scope.c_str(), (long long)off, (unsigned long long)size, (unsigned long long)n,

@@ -78,6 +78,7 @@ $linkArgs = @()
 
 if ($TestPackage) {
     $text = [System.IO.File]::ReadAllText($manifest) -replace 'android:label="([^"]*)"', 'android:label="$1 (NCE)"'
+    $text = $text.Replace('io.github.liulianpi716.p5rshift.logprovider', 'io.github.liulianpi716.p5rshift.nce.logprovider')
     $manifest = "$out\AndroidManifest.test.xml"
     [System.IO.File]::WriteAllText($manifest, $text)
     $package = ([regex]::Match($text, 'package="([^"]+)"')).Groups[1].Value
@@ -94,6 +95,9 @@ Add-Type -AssemblyName System.IO.Compression.FileSystem
 $apk = [System.IO.Compression.ZipFile]::Open("$out\base.apk", "Update")
 # aapt2 on Windows writes nested assets with backslashes, which Android cannot open.
 if ($Game -eq "p5r") {
+    $stamp = "$out\p5r-build.txt"
+    [IO.File]::WriteAllText($stamp, [Guid]::NewGuid().ToString("N"), [Text.Encoding]::ASCII)
+    [IO.Compression.ZipFileExtensions]::CreateEntryFromFile($apk, $stamp, "assets/p5r-build.txt") | Out-Null
     $assets = "$root\games\p5r\assets"
     foreach ($file in Get-ChildItem -LiteralPath $assets -Recurse -File) {
         $name = $file.FullName.Substring($assets.Length + 1).Replace('\', '/')
@@ -134,6 +138,11 @@ $apk.Dispose()
 & "$bt\apksigner.bat" sign --ks "$env:USERPROFILE\.android\debug.keystore" --ks-pass pass:android --key-pass pass:android `
     --out "$out\$Game.apk" "$out\aligned.apk"
 if ($LASTEXITCODE) { throw "apksigner failed" }
+if ($Game -eq "p5r") {
+    $readelf = "$ndk\toolchains\llvm\prebuilt\windows-x86_64\bin\llvm-readelf.exe"
+    & python -B "$root\android\archive_p5r.py" "$out\$Game.apk" $readelf "$build\libp5r.so" @extraLibs
+    if ($LASTEXITCODE) { throw "P5RP symbol archive failed" }
+}
 $size = [math]::Round((Get-Item "$out\$Game.apk").Length / 1MB, 1)
 Write-Host "APK: $out\$Game.apk ($size MB)"
 

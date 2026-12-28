@@ -2,6 +2,10 @@
 #include <cstdio>
 #include <cstdlib>
 #include <deque>
+#include <mutex>
+#if defined(__ANDROID__) && defined(NX_P5R)
+#include "platform_android.h"
+#endif
 
 #include "ipc.h"
 #include "language.h"
@@ -130,6 +134,7 @@ std::shared_ptr<Service> library_applet(uint32_t applet_id, uint32_t mode) {
         std::shared_ptr<EventState> inter_ready = std::make_shared<EventState>();
         std::vector<std::vector<uint8_t>> in;
         std::deque<std::shared_ptr<Service>> out;
+        std::mutex output_mutex;
         bool started = false;
         uint32_t result = 0;
     };
@@ -141,11 +146,18 @@ std::shared_ptr<Service> library_applet(uint32_t applet_id, uint32_t mode) {
             c.out_copy.push_back(event_handle(st->done));
             return 0u;
         };
-        s.cmds[1] = [st](IpcCtx& c) { c.push<uint8_t>(st->started); return 0u; };  // IsCompleted
+        s.cmds[1] = [st](IpcCtx& c) { std::lock_guard lk(st->output_mutex); c.push<uint8_t>(st->started); return 0u; };  // IsCompleted
         s.cmds[10] = [st](IpcCtx&) {                                                // Start
-            for (size_t i = 0; i < st->in.size(); i++)
+            if (st->id != 0x11) for (size_t i = 0; i < st->in.size(); i++)
                 log("am: applet 0x%x input storage #%zu (%zu bytes): %s", st->id, i, st->in[i].size(), hex_dump(st->in[i]).c_str());
-            st->started = true;
+            auto complete = [st](std::vector<uint8_t> out) {
+                std::lock_guard lk(st->output_mutex);
+                st->out.push_back(make_storage(std::move(out)));
+                st->started = true;
+                st->out_ready->signaled = true;
+                st->done->signaled = true;
+                notify_all();
+            };
             std::vector<uint8_t> out;
             if (st->id == 0x10 && !st->in.empty()) {  // playerSelect: the last input is PselUiSettings (u32 UiMode first)
                 const auto& in = st->in.back();
@@ -172,15 +184,40 @@ std::shared_ptr<Service> library_applet(uint32_t applet_id, uint32_t mode) {
             } else if (st->id == 0x11) { // swkbd (SoftwareKeyboard)
                 // Swkbd output storage: u32 SwkbdResult (0 = Ok) + string buffer (0x7D4 bytes)
                 out.assign(0x7D8, 0);
-                log("am: swkbd applet (0x11) invoked; returning default OK output storage");
+#if defined(__ANDROID__) && defined(NX_P5R)
+                // SwkbdArgCommon follows the applet header. The initial string lives in the work buffer.
+                out[0] = 1;  // Cancel on an unavailable window or an invalid request.
+                if (st->in.size() >= 3 && st->in[1].size() >= 0x3c8) {
+                    const auto& arg = st->in[1];
+                    auto word = [&](size_t off) { uint32_t x; std::memcpy(&x, arg.data()+off, 4); return x; };
+                    auto text = [](const auto& buf, size_t off, size_t count) {
+                        std::u16string result;
+                        if (off <= buf.size() && count <= (buf.size()-off)/2) {
+                            result.resize(count);
+                            if (count) std::memcpy(result.data(), buf.data()+off, count*2);
+                            result.resize(std::char_traits<char16_t>::length(result.c_str()));
+                        }
+                        return result;
+                    };
+                    const unsigned max = std::min(999u, word(0x3ac) ? word(0x3ac) : 999u);
+                    const unsigned min = std::min(max, word(0x3b0));
+                    log("am: swkbd requested min=%u max=%u", min, max);
+                    if (plat::show_keyboard(text(arg, 0x24, 65), text(st->in[2], word(0x3c0), word(0x3c4)),
+                                            min, max, [complete, max](std::u16string value) {
+                        std::vector<uint8_t> result(0x7d8, 0);
+                        if (value.empty() || value.size() > max) result[0] = 1;
+                        else std::memcpy(result.data()+4, value.data(), value.size()*2);
+                        log("am: swkbd %s", result[0] ? "cancelled" : "confirmed");
+                        complete(std::move(result));
+                    })) return 0u;
+                }
+#endif
             } else {
                 log("am: library applet 0x%x is not emulated; answering with zeroed output storage", st->id);
                 // Never return a 0-byte storage: callers read a return header from PopOutData
                 out.assign(0x1000, 0);
             }
-            st->out.push_back(make_storage(std::move(out)));
-            st->out_ready->signaled = true;
-            st->done->signaled = true;
+            complete(std::move(out));
             return 0u;
         };
         s.cmds[20] = [](IpcCtx&) { return 0u; };  // RequestExit
@@ -193,6 +230,7 @@ std::shared_ptr<Service> library_applet(uint32_t applet_id, uint32_t mode) {
             return 0u;
         };
         s.cmds[101] = [st](IpcCtx& c) {  // PopOutData -> IStorage
+            std::lock_guard lk(st->output_mutex);
             if (st->out.empty()) return 0x2A80u;
             c.push_object(st->out.front());
             st->out.pop_front();

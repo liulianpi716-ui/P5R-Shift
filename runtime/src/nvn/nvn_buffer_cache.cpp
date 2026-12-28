@@ -254,7 +254,7 @@ bool add_block() {
     ai.allocationSize = req.size;
     ai.memoryTypeIndex = upload_memory_type(req.memoryTypeBits);  // as the upload ring
     void* p = nullptr;
-    if (p_vkAllocateMemory(d, &ai, nullptr, &b.memory) != VK_SUCCESS || p_vkBindBufferMemory(d, b.buffer, b.memory, 0) ||
+    if (allocate_gpu_memory(ai, b.memory) != VK_SUCCESS || p_vkBindBufferMemory(d, b.buffer, b.memory, 0) ||
         p_vkMapMemory(d, b.memory, 0, VK_WHOLE_SIZE, 0, &p) != VK_SUCCESS) {
         p_vkDestroyBuffer(d, b.buffer, nullptr);
         if (b.memory) p_vkFreeMemory(d, b.memory, nullptr);
@@ -284,7 +284,10 @@ void evict_stale() {
     uint64_t stale_limit = (g_used < budget() / 2) ? (kStaleSubmits * 3) : kStaleSubmits;
 #if defined(__ANDROID__)
     const bool trim = plat::take_scene_cache_trim();
-    if (trim) stale_limit = kStaleSubmits / 3;
+    if (trim) {
+        trim_gpu_cache("system pressure");
+        stale_limit = kStaleSubmits / 3;
+    }
     const size_t before = g_retired.size();
     uint64_t bytes = 0;
 #endif
@@ -360,7 +363,12 @@ void cache_evict_address(const uint8_t* p) {
 }
 
 void cache_begin_submit() {
-    if (!on()) return;
+    if (!on()) {
+#if defined(__ANDROID__)
+        if (++g_submits % 64 == 0 && plat::take_scene_cache_trim()) trim_gpu_cache("system pressure");
+#endif
+        return;
+    }
     const uint64_t done = async_gpu() ? frame_completed() : UINT64_MAX;  // synchronous: every submit was waited for
     size_t kept = 0;
     for (const Retired& r : g_retired)

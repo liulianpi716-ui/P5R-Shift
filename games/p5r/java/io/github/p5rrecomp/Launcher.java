@@ -94,9 +94,9 @@ public class Launcher extends Activity {
     static final int PICK_ZIP = 1, PICK_FOLDER = 2, PICK_GAME = 3, PICK_KEYS = 4,
             PICK_ICON = 5, PREPARE = 6, PICK_CPK = 7, PICK_DRIVER = 8, PICK_WALLPAPER = 9;
 
-    static final String[] FPS_VALUES = {"30", "60", "90", "120"};
-    static final String[] FPS_LABELS_ES = {"30 FPS", "60 FPS", "90 FPS (experimental)", "120 FPS (experimental)"};
-    static final String[] FPS_LABELS_EN = {"30 FPS", "60 FPS", "90 FPS (Experimental)", "120 FPS (Experimental)"};
+    static final String[] FPS_VALUES = {"30", "60", "120"};
+    static final String[] FPS_LABELS_ES = {"30 FPS", "60 FPS", "120 FPS (experimental)"};
+    static final String[] FPS_LABELS_EN = {"30 FPS", "60 FPS", "120 FPS (Experimental)"};
     static final String[] RESOLUTIONS = {"360p", "480p", "540p", "720p", "1080p", "1440p", "2160p"};
     static final String[] RESOLUTION_LABELS = {"360P", "480P", "540P", "720P", "1080P", "2K", "4K"};
 
@@ -106,6 +106,7 @@ public class Launcher extends Activity {
         final String descEs, descEn;
         final String[] values, labelsEs, labelsEn;
         final boolean modal;
+        final int defaultPick;
         int pick;
         View rowView;
         P5Views.SegmentedControl segView;
@@ -123,6 +124,14 @@ public class Launcher extends Activity {
             this.labelsEs = labelsEs;
             this.labelsEn = labelsEn;
             this.pick = pick;
+            int initial = pick;
+            for (String entry : DEFAULT_CONFIG) {
+                if (!entry.startsWith(key + "=")) continue;
+                String value = entry.substring(key.length() + 1);
+                for (int i = 0; i < values.length; i++) if (value.equals(values[i])) initial = i;
+                break;
+            }
+            defaultPick = initial;
             this.modal = modal;
         }
     }
@@ -218,15 +227,17 @@ public class Launcher extends Activity {
     String label(Option o) {
         if ("NX_P5R_PAD_STYLE".equals(o.key)) {
             String id = TouchDeck.active(config);
-            if (id.startsWith("user_")) return TouchDeck.displayName(config, id);
+            if (TouchDeck.TOUCH.equals(id) || id.startsWith("user_")) return TouchDeck.displayName(config, id);
         }
         return t(o.labelsEs[o.pick], o.labelsEn[o.pick]);
     }
 
     void showDeckPicker(Option o) {
         List<String> ids = TouchDeck.ids(config);
-        String[] names = java.util.Arrays.copyOf(labelsOf(o), ids.size());
-        for (int i = o.values.length; i < ids.size(); i++)
+        String[] names = new String[ids.size()];
+        names[0] = TouchDeck.displayName(config, TouchDeck.TOUCH);
+        System.arraycopy(labelsOf(o), 0, names, 1, o.values.length);
+        for (int i = 1 + o.values.length; i < ids.size(); i++)
             names[i] = TouchDeck.displayName(config, ids.get(i));
         P5Views.showPickerDialog(this, t(o.es, o.en), names, ids.indexOf(TouchDeck.active(config)), index -> {
             String id = ids.get(index);
@@ -240,7 +251,7 @@ public class Launcher extends Activity {
                 Toast.makeText(this, "布局数据无效", Toast.LENGTH_SHORT).show();
             }
             refresh();
-        }, o.values.length);
+        }, 1 + o.values.length);
     }
 
     String[] labelsOf(Option o) {
@@ -336,139 +347,123 @@ public class Launcher extends Activity {
 
     String gameUri() { return prefs().getString("uri", null); }
 
-    // 只有“还没有游戏文件或密钥”时才扫描，已经选好的绝不覆盖。
-    // 扫描放到后台线程，避免大目录遍历卡住界面。
-    private volatile boolean autoScanRunning = false;
-
-    // 游戏文件可能放在任何位置，所以从外部存储根目录整体遍历（有深度和数量上限）。
-    // 先扫常见位置（几乎立刻命中），扫不到再退到根目录浅层遍历。
     private static final String[] SCAN_QUICK = {
         "/storage/emulated/0/p5r", "/storage/emulated/0/P5R",
         "/storage/emulated/0/Download", "/storage/emulated/0/Downloads",
         "/storage/emulated/0/文档", "/storage/emulated/0/Documents",
         "/storage/emulated/0/Android/data", "/storage/emulated/0/游戏",
     };
-    private static final String[] SCAN_ROOTS = {"/storage/emulated/0"};
     private static final int SCAN_MAX_DEPTH = 3;
     private static final int SCAN_MAX_DIRS = 1200;
 
+    private boolean autoScanRunning, cacheReady;
+    private int pendingPlay = -1;
+
+    private File previousFolder(Uri uri) {
+        if ("file".equals(uri.getScheme())) return new File(uri.getPath()).getParentFile();
+        if ("com.android.externalstorage.documents".equals(uri.getAuthority())
+                && android.provider.DocumentsContract.isDocumentUri(this, uri)) {
+            String id = android.provider.DocumentsContract.getDocumentId(uri);
+            if (id.startsWith("primary:") && !id.contains(".."))
+                return new File(Environment.getExternalStorageDirectory(), id.substring(8)).getParentFile();
+        }
+        return null;
+    }
+
+    private String identify(Uri uri, String name) {
+        File keys = keysFile(this, "prod.keys"), title = keysFile(this, "title.keys");
+        try (ParcelFileDescriptor fd = getContentResolver().openFileDescriptor(uri, "r")) {
+            return fd == null ? null : Importer.identify(fd.getFd(), name, keys.getPath(),
+                    title.isFile() ? title.getPath() : "");
+        } catch (IOException | SecurityException ignored) {
+            return null;
+        }
+    }
+
     void autoLockIfPossible() {
-        if (!hasAccess()) return;
-        boolean needGame = gameUri() == null || !gameReadable();
-        if (!needGame && hasKeys()) return;  // 都齐了，什么都不做
-        if (autoScanRunning) return;
+        if (!hasAccess() || autoScanRunning) return;
         autoScanRunning = true;
-        new Thread(new Runnable() {
-            @Override
-            public void run() {
-                final Found found = new Found();
-                try {
-                    scanForGameFiles(found);
-                } catch (Throwable ignored) {
-                }
-                final boolean wrote = autoLockFound(found);
-                new Handler(Looper.getMainLooper()).post(new Runnable() {
-                    @Override
-                    public void run() {
-                        autoScanRunning = false;
-                        if (wrote) {
-                            load();
-                            refresh();
+        String selected = gameUri();
+        String name = gameName();
+        new Thread(() -> {
+            String cached = GameFiles.cachedBuild(dataDir());
+            String build = null;
+            File match = null;
+            try {
+                Uri uri = selected == null ? null : Uri.parse(selected);
+                boolean readable = uri != null && gameReadable(uri);
+                GameFiles found = new GameFiles();
+                if (!readable || !hasKeys()) {
+                    File parent = uri == null ? null : previousFolder(uri);
+                    if (parent != null) found.scan(parent, 0, 1);
+                    for (String r : SCAN_QUICK) found.scan(new File(r), 0, 1);
+                    for (int pass = 0; pass < 2; ++pass) {
+                        if (pass == 1) found.scan(Environment.getExternalStorageDirectory(), SCAN_MAX_DEPTH, SCAN_MAX_DIRS);
+                        if (!hasKeys()) copyFoundKeys(found);
+                        if (!hasKeys()) continue;
+                        if (readable) break;
+                        for (File file : found.games) {
+                            String id = identify(Uri.fromFile(file), file.getName());
+                            if (id == null) continue;
+                            if (match == null || id.equals(cached)) {
+                                match = file;
+                                build = id;
+                            }
+                            if (cached == null || cached.equals(id)) break;
                         }
+                        if (match != null && (cached == null || cached.equals(build))) break;
+                        found.games.clear();
                     }
-                });
+                    if (!readable && !hasKeys() && found.games.size() == 1)
+                        match = found.games.iterator().next();
+                }
+                if (readable && cached != null && hasKeys()) build = identify(uri, name);
+            } catch (RuntimeException e) {
+                android.util.Log.w("P5R", "Could not check game files", e);
             }
+            final File game = match;
+            final boolean ready = cached != null && cached.equals(build);
+            runOnUiThread(() -> {
+                autoScanRunning = false;
+                if (isFinishing() || isDestroyed()) return;
+                if (!java.util.Objects.equals(selected, gameUri()) || !name.equals(gameName())) {
+                    autoLockIfPossible();
+                    return;
+                }
+                if (game != null) prefs().edit().putString("uri", Uri.fromFile(game).toString())
+                        .putString("name", game.getName()).apply();
+                cacheReady = ready;
+                updateReadiness();
+                if (pendingPlay >= 0) {
+                    int scene = pendingPlay;
+                    pendingPlay = -1;
+                    onPlayClicked(scene);
+                }
+            });
         }, "auto-scan").start();
     }
 
-    static final class Found {
-        File game, prodKeys, titleKeys;
-    }
-
-    private void scanForGameFiles(Found out) {
-        // 第一轮：常见位置，只扫一层，命中就返回（绝大多数情况在这里结束）
-        String gameNameWanted0 = prefs().getString("name", null);
-        for (String r : SCAN_QUICK) {
-            File dir = new File(r);
-            if (!dir.isDirectory()) continue;
-            File[] kids = dir.listFiles();
-            if (kids == null) continue;
-            for (File f : kids) {
-                if (f == null || f.isDirectory()) continue;
-                String n = f.getName().toLowerCase(Locale.ROOT);
-                if (out.prodKeys == null && n.equals("prod.keys")) out.prodKeys = f;
-                if (out.titleKeys == null && n.equals("title.keys")) out.titleKeys = f;
-                if (n.endsWith(".nsp") || n.endsWith(".xci")) {
-                    if (out.game == null || (gameNameWanted0 != null && f.getName().equals(gameNameWanted0))) out.game = f;
-                }
-            }
-        }
-        if (out.game != null) return;  // 常见位置已有，不再深扫
-
-        // 第二轮：根目录浅层遍历（最多 3 层 / 1200 个目录）
-        java.util.ArrayDeque<File> queue = new java.util.ArrayDeque<>();
-        for (String r : SCAN_ROOTS) queue.add(new File(r));
-        int visited = 0;
-        String gameNameWanted = prefs().getString("name", null);  // 之前选过的名字优先
-        while (!queue.isEmpty() && visited < SCAN_MAX_DIRS && out.game == null) {
-            File dir = queue.poll();
-            if (dir == null || !dir.isDirectory()) continue;
-            int depth = 0;
-            for (File p = dir; p != null; p = p.getParentFile()) depth++;
-            if (depth > SCAN_MAX_DEPTH) continue;
-            visited++;
-            File[] kids = dir.listFiles();
-            if (kids == null) continue;
-            for (File f : kids) {
-                if (f == null) continue;
-                String n = f.getName().toLowerCase(Locale.ROOT);
-                if (f.isDirectory()) {
-                    if (n.startsWith("android") || n.startsWith(".") || n.equals("lost+found")) continue;
-                    queue.add(f);
-                    continue;
-                }
-                if (out.prodKeys == null && n.equals("prod.keys")) out.prodKeys = f;
-                if (out.titleKeys == null && n.equals("title.keys")) out.titleKeys = f;
-                boolean isGame = n.endsWith(".nsp") || n.endsWith(".xci");
-                if (!isGame) continue;
-                // 优先“之前选过的那个名字”；没有偏好就取第一个找到的
-                if (gameNameWanted != null && f.getName().equals(gameNameWanted)) {
-                    out.game = f;
-                } else if (out.game == null) {
-                    out.game = f;
-                }
-            }
-        }
-    }
-
-    // 把扫描到的结果写进偏好设置：游戏用 content:// URI（和手动选择一致），密钥复制到 App 私有目录。
-    private boolean autoLockFound(Found found) {
-        if (found == null) return false;
-        boolean any = false;
-        if (found.game != null) {
-            Uri uri = Uri.fromFile(found.game);
-            prefs().edit().putString("uri", uri.toString()).putString("name", found.game.getName()).apply();
-            any = true;
-        }
-        for (File k : new File[]{found.prodKeys, found.titleKeys}) {
+    private void copyFoundKeys(GameFiles found) {
+        for (File k : found.findKeys()) {
             if (k == null) continue;
-            String target = k.getName().toLowerCase(Locale.ROOT).contains("title") ? "title.keys" : "prod.keys";
             try (InputStream in = new FileInputStream(k)) {
-                byte[] buf = new byte[1 << 20];
-                int n = 0, r;
-                while (in != null && n < buf.length && (r = in.read(buf, n, buf.length - n)) > 0) n += r;
-                String text = new String(buf, 0, n, "UTF-8");
-                if (target.equals("prod.keys") && !text.contains("header_key") && !text.contains("master_key_00")) continue;
-                File dst = keysFile(this, target);
-                dst.getParentFile().mkdirs();
-                try (OutputStream os = new FileOutputStream(dst)) {
-                    os.write(buf, 0, n);
-                }
-                any = true;
-            } catch (Exception ignored) {
-            }
+                importKeys(in);
+            } catch (IOException | SecurityException ignored) {}
         }
-        return any;
+    }
+
+    private boolean importKeys(InputStream in) throws IOException {
+        if (in == null) return false;
+        byte[] buf = new byte[1 << 20];
+        int n = GameFiles.readKeys(in, buf);
+        String target = GameFiles.keyType(buf, n);
+        if (target == null) return false;
+        File dst = keysFile(this, target);
+        dst.getParentFile().mkdirs();
+        try (OutputStream out = new FileOutputStream(dst)) {
+            out.write(buf, 0, n);
+        }
+        return target.equals("prod.keys");
     }
 
     String gameName() { return prefs().getString("name", ""); }
@@ -478,7 +473,10 @@ public class Launcher extends Activity {
     boolean hasKeys() { return keysFile(this, "prod.keys").length() > 0; }
 
     boolean gameReadable() {
-        Uri u = Uri.parse(gameUri());
+        return gameReadable(Uri.parse(gameUri()));
+    }
+
+    private boolean gameReadable(Uri u) {
         if ("file".equals(u.getScheme())) {  // 自动扫描写入的本地路径
             File f = new File(u.getPath() == null ? "" : u.getPath());
             return f.canRead();
@@ -490,15 +488,7 @@ public class Launcher extends Activity {
         }
     }
 
-    boolean prepared() {
-        File note = new File(dataDir(), "spirv/import.txt");
-        if (!note.canRead()) return false;
-        try (BufferedReader r = new BufferedReader(new FileReader(note))) {
-            return gameName().equals(r.readLine());
-        } catch (Exception e) {
-            return false;
-        }
-    }
+    boolean prepared() { return cacheReady; }
 
     String displayName(Uri uri) {
         try (Cursor c = getContentResolver().query(uri, new String[] {OpenableColumns.DISPLAY_NAME}, null, null, null)) {
@@ -543,20 +533,8 @@ public class Launcher extends Activity {
         }
         boolean prod = false;
         for (Uri uri : uris) {
-            String name = displayName(uri).toLowerCase(Locale.ROOT);
-            String target = name.contains("title") ? "title.keys" : "prod.keys";
             try (InputStream in = getContentResolver().openInputStream(uri)) {
-                byte[] buf = new byte[1 << 20];
-                int n = 0, r;
-                while (in != null && n < buf.length && (r = in.read(buf, n, buf.length - n)) > 0) n += r;
-                String text = new String(buf, 0, n, "UTF-8");
-                if (target.equals("prod.keys") && !text.contains("header_key") && !text.contains("master_key_00")) continue;
-                File f = keysFile(this, target);
-                f.getParentFile().mkdirs();
-                try (OutputStream out = new FileOutputStream(f)) {
-                    out.write(buf, 0, n);
-                }
-                prod |= target.equals("prod.keys");
+                prod |= importKeys(in);
             } catch (Exception ignored) {
             }
         }
@@ -565,6 +543,39 @@ public class Launcher extends Activity {
                     t("Ese archivo no tiene las claves (header_key). Elige el prod.keys de tu consola.",
                             "That file has no keys (header_key). Choose your console's prod.keys."));
         }
+    }
+
+    private boolean checkingShaders;
+    private void checkShaders() {
+        if (!hasAccess()) { askAccess(); return; }
+        if (checkingShaders) return;
+        checkingShaders = true;
+        boolean zh = Lang.current().startsWith("zh");
+        File root = dataDir();
+        String source = gameUri();
+        Toast.makeText(this, zh ? "正在检查着色器，请稍候…" : "Checking shader files…", Toast.LENGTH_LONG).show();
+        LocalDiagnostics.worker.execute(() -> {
+            GameFiles.ShaderCheck check = null;
+            try { check = GameFiles.checkShaders(root); } catch (IOException | SecurityException ignored) {}
+            final GameFiles.ShaderCheck c = check;
+            runOnUiThread(() -> {
+                checkingShaders = false;
+                if (isFinishing() || isDestroyed() || !root.equals(dataDir()) || !java.util.Objects.equals(source, gameUri())) return;
+                String title = zh ? "着色器检查" : "Shader check";
+                String msg = c == null ? (zh ? "无法读取着色器清单。" : "Shader index unavailable.") :
+                        String.format(Locale.ROOT, zh ? "清单 %d 项，缺失 %d，大小、文件头或读取异常 %d，翻译失败 %d。" :
+                                "%d entries, %d missing, %d invalid or unreadable, %d translation failures.",
+                                c.total, c.missing, c.invalid, c.failed);
+                if (c != null && c.failed + c.invalid + c.missing == 0) { tell(title, msg); return; }
+                if (source == null || !gameReadable() || !hasKeys()) {
+                    tell(title, msg + (zh ? "\n请先选好游戏文件和密钥。" : "\nSelect the game file and keys first."));
+                    return;
+                }
+                P5Views.showMessageDialog(this, title, msg + (zh ? "\n可从已选游戏重新生成着色器。保留存档和设置。" :
+                        "\nRebuild from the selected game? Saves and settings are preserved."),
+                        zh ? "重新生成" : "Rebuild", this::prepare, null, null, zh ? "取消" : "Cancel");
+            });
+        });
     }
 
     void prepare() {
@@ -821,6 +832,7 @@ public class Launcher extends Activity {
     @Override
     protected void onCreate(Bundle state) {
         initDataDir(this);
+        LocalDiagnostics.enter(this,"launcher");
         super.onCreate(state);
         getWindow().addFlags(WindowManager.LayoutParams.FLAG_FULLSCREEN);
         if (Build.VERSION.SDK_INT >= 28) {
@@ -847,6 +859,19 @@ public class Launcher extends Activity {
         if ("io.github.liulianpi716.p5rshift".equals(getPackageName())) checkForUpdatesOnLaunch();
         // 首次启动也要试一次自动锁定：此时若权限已给，就直接省掉手动选文件那两步。
         autoLockIfPossible();
+        if (state == null && getPackageName().endsWith(".nce")
+                && (getApplicationInfo().flags & android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE) != 0
+                && getIntent().getBooleanExtra("p5r_mod_manager", false)) {
+            new PatchManager(this).open(null);
+            return;
+        }
+        if (state == null && getPackageName().endsWith(".nce")
+                && (getApplicationInfo().flags & android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE) != 0
+                && getIntent().getBooleanExtra("p5r_report_preview", false)) {
+            selectTab(TAB_FILES, 2, false);
+            LocalDiagnostics.preview(this);
+            return;
+        }
         launchDirectSceneOnColdStart(state == null);
     }
 
@@ -857,6 +882,11 @@ public class Launcher extends Activity {
         intent.removeExtra("p5r_scene_test");
         if (!coldStart || (getApplicationInfo().flags & android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE) == 0)
             return;
+        if (scene == 14 && getPackageName().endsWith(".nce") && hasAccess()) {
+            refresh();
+            onPlayClicked(scene);
+            return;
+        }
         File sceneFile = scene == 13
                 ? new File(getFilesDir(), "p5r-bookmark.bin")
                 : new File(new File(dataDir(), "mods/_P5RSceneBench"), scene + ".CPK");
@@ -876,9 +906,15 @@ public class Launcher extends Activity {
         }
     }
 
+    private boolean checkExits;
+
     @Override
     public void onWindowFocusChanged(boolean hasFocus) {
         super.onWindowFocusChanged(hasFocus);
+        if (hasFocus && checkExits && !launchingGame) {
+            checkExits = false;
+            LocalDiagnostics.check(this);
+        }
         if (hasFocus) {
             hideSystemBars();
             if (introOverlay != null) {
@@ -909,6 +945,8 @@ public class Launcher extends Activity {
     @Override
     protected void onResume() {
         super.onResume();
+        checkExits = true;
+        LocalDiagnostics.enter(this,"launcher");
         getSystemService(InputManager.class).registerInputDeviceListener(controllerListener, null);
         if (waitingForUpdatePermission) {
             waitingForUpdatePermission = false;
@@ -958,6 +996,10 @@ public class Launcher extends Activity {
                         | View.SYSTEM_UI_FLAG_HIDE_NAVIGATION
                         | View.SYSTEM_UI_FLAG_FULLSCREEN);
     }
+
+    private static final String[] ACTION_OPTIONS = {
+        "NX_TOUCH_ACTION_EYE", "NX_TOUCH_ACTION_RUN", "NX_TOUCH_ACTION_SOUND", "NX_TOUCH_ACTION_GUIDE"
+    };
 
     static void initOptions(List<Option> options) {
         // DISPLAY (Resolution & Scaling -> Image Enhancement -> Widescreen & Framing -> Language)
@@ -1028,8 +1070,8 @@ public class Launcher extends Activity {
         // PERFORMANCE (Engine & Pacing -> Visual Quality -> Diagnostics)
         options.add(new Option(TAB_PERFORMANCE, "NX_FPS_CAP",
                 "Límite de FPS", "Frame Rate Cap",
-                "90 y 120 FPS solo están disponibles en algunas escenas. Reinicia el juego para aplicar los cambios.",
-                "90 and 120 FPS are available in some scenes. Restart the game to apply changes.",
+                "120 FPS solo está disponible en algunas escenas. Reinicia el juego para aplicar los cambios.",
+                "120 FPS is available in some scenes. Restart the game to apply changes.",
                 FPS_VALUES, FPS_LABELS_ES, FPS_LABELS_EN, 0, true));
         options.add(new Option(TAB_PERFORMANCE, "NX_REPLAY_THREAD",
                 "Hilo de replay asíncrono", "Async Replay Thread",
@@ -1093,7 +1135,7 @@ public class Launcher extends Activity {
                 "Displays live frame rate overlay while playing",
                 new String[] {"0", "1"},
                 new String[] {"NO", "SÍ"},
-                new String[] {"OFF", "ON"}, 1, false));
+                new String[] {"OFF", "ON"}, 0, false));
         options.add(new Option(TAB_FILES, "NX_ENABLE_LOG",
                 "Registro de depuración (nx.log)", "Debug Logging (nx.log)",
                 "Graba detalles del motor y GPU en nx.log (los cierres se guardan siempre)",
@@ -1110,6 +1152,11 @@ public class Launcher extends Activity {
                 new String[] {"0", "1"},
                 new String[] {"NO", "SÍ"},
                 new String[] {"OFF", "ON"}, 1, false));
+        options.add(new Option(TAB_CONTROLS, "NX_P5R_PAD_STYLE",
+                "Estilo de botones táctiles", "Virtual Button Style",
+                "Elige el aspecto y la distribución de los botones en pantalla.",
+                "Choose the on-screen button appearance and layout.",
+                PadStyle.VALUES, new String[]{"Switch","Xbox","PS4","PS5","Teclado"}, PadStyle.LABELS, 1, true));
         options.add(new Option(TAB_CONTROLS, "NX_TOUCH_HIDE",
                 "Ocultar controles táctiles", "Hide Touch Controls",
                 "Oculta los gráficos táctiles manteniendo la entrada activa",
@@ -1117,6 +1164,13 @@ public class Launcher extends Activity {
                 new String[] {"0", "1"},
                 new String[] {"NO", "SÍ"},
                 new String[] {"OFF", "ON"}, 0, false));
+        options.add(new Option(TAB_CONTROLS, "NX_TOUCH_IDLE_DIM",
+                "Atenuar al estar inactivo", "Dim idle controls",
+                "Reduce la opacidad tras 8 segundos sin tocar la pantalla",
+                "Dim touch controls after 8 seconds without touch input",
+                new String[] {"0", "1"},
+                new String[] {"NO", "SÍ"},
+                new String[] {"OFF", "ON"}, 1, false));
         options.add(new Option(TAB_CONTROLS, "NX_TOUCH_OPACITY",
                 "Opacidad de botones", "Button Opacity",
                 "Transparencia del mando táctil sobre el juego",
@@ -1178,11 +1232,16 @@ public class Launcher extends Activity {
                 new String[] {"auto", "switch", "xbox", "ps4", "ps5", "keyboard"},
                 new String[] {"Automático", "Switch", "Xbox", "PS4", "PS5", "Teclado"},
                 new String[] {"Automatic", "Switch", "Xbox", "PS4", "PS5", "Keyboard"}, 0, true));
-        options.add(new Option(TAB_CONTROLS, "NX_P5R_PAD_STYLE",
-                "Estilo de botones táctiles", "Virtual Button Style",
-                "Elige el aspecto y la distribución de los botones en pantalla.",
-                "Choose the on-screen button appearance and layout.",
-                PadStyle.VALUES, new String[]{"Switch","Xbox","PS4","PS5","Teclado"}, PadStyle.LABELS, 1, true));
+        String[] titles = {"第三只眼常驻", "疾跑常驻", "按键音效"};
+        for (int i = 0; i < titles.length; i++) {
+            String help = i == 2 ? "点击触屏动作按钮时播放音效" : "开启后点按切换，关闭后按住生效";
+            options.add(new Option(TAB_CONTROLS, ACTION_OPTIONS[i], titles[i], titles[i], help, help,
+                    new String[]{"0","1"}, new String[]{"关","开"}, new String[]{"关","开"}, 1, false));
+        }
+        String guideHelp = "控制探索时左下角的按键提示。全部显示仅显示当前场景可用的提示。";
+        String[] guideModes = {"跟随游戏","全部显示","全部隐藏"};
+        options.add(new Option(TAB_CONTROLS, "NX_TOUCH_ACTION_GUIDE", "探索按键提示", "探索按键提示",
+                guideHelp, guideHelp, new String[]{"0","1","2"}, guideModes, guideModes, 0, false));
         options.add(new Option(TAB_CONTROLS, "NX_P5R_SKIP_INTRO",
                 "Saltar introducción", "Skip Startup Intro",
                 "Pulsa para saltar logos y vídeos antes del título. Las pantallas de red se mantienen.",
@@ -1488,6 +1547,42 @@ public class Launcher extends Activity {
         }
     }
 
+    static void confirmPageReset(android.content.Context context, Runnable reset) {
+        P5Views.showMessageDialog(context, Lang.t("Restaurar valores", "Restore defaults"),
+                Lang.t("¿Restaurar solo esta página?", "Restore only this page to its defaults?"),
+                Lang.t("Restaurar", "Restore"), reset, null, null, Lang.t("Cancelar", "Cancel"));
+    }
+
+    private void addPageReset(LinearLayout list, int tab) {
+        addActionRow(list, t("Página actual", "Current page"), "",
+                t("Restaurar valores", "Restore defaults"), v -> {
+                    int sub = activeSubTab[tab];
+                    confirmPageReset(this, () -> resetPage(tab, sub));
+                }, null, null, false);
+    }
+
+    private void resetPage(int tab, int sub) {
+        if (tab == TAB_FILES && sub == 1) {
+            setWallpaperDim(1);
+            setHalftoneMode(P5BackgroundView.HALFTONE_RIBBONS);
+            setAnimatedDefaultWallpaper(true);
+            setLauncherSfxEnabled(true);
+            setLauncherHapticsEnabled(true);
+            resetLauncherWallpaper();
+            return;
+        }
+        if (!hasAccess()) { askAccess(); return; }
+        for (Option o : options) {
+            if (o.tab == tab && Integer.valueOf(sub).equals(rowSubTabs.get(o.rowView))) o.pick = o.defaultPick;
+        }
+        if (!save(tab == TAB_CONTROLS && sub == 0)) { refresh(); return; }
+        if (tab == TAB_CONTROLS && sub == 1) {
+            ControllerStyles.resetVisible(this);
+            refreshControllers();
+        }
+        syncOptionViews();
+    }
+
     private View buildSettingsPanel(int tab, String title, String subtitle) {
         LinearLayout col = new LinearLayout(this);
         col.setOrientation(LinearLayout.VERTICAL);
@@ -1508,6 +1603,7 @@ public class Launcher extends Activity {
         int curSub = 0;
         for (Option o : options) {
             if (o.tab != tab) continue;
+            if ("NX_COLOR_PROFILE".equals(o.key)) continue;
             if (tab == TAB_DISPLAY) {
                 if ("RESOLUTION".equals(o.key)) curSub = 0;
                 else if ("NX_FXAA".equals(o.key)) curSub = 1;
@@ -1521,6 +1617,7 @@ public class Launcher extends Activity {
             addOptionRow(list, o);
             tagSubTabFrom(list, before, curSub);
         }
+        addPageReset(list, tab);
         tabLists[tab] = list;
         tabScrolls[tab] = scroll;
         scroll.addView(list);
@@ -1548,9 +1645,20 @@ public class Launcher extends Activity {
         int before = list.getChildCount();
         Option touchShow = findOption("NX_TOUCH_SHOW");
         if (touchShow != null) addOptionRow(list, touchShow);
+        boolean zhPad = Lang.current().startsWith("zh");
+        if (getPackageName().endsWith(".nce")) addActionRow(list, zhPad ? "标准按键测试" : "Test standard controls",
+                zhPad ? "仅本次使用默认 Xbox 按键，不覆盖布局" : "Use default Xbox buttons for this session only",
+                zhPad ? "启动测试" : "Start test", v -> {
+                    if (autoScanRunning) {
+                        Toast.makeText(this, zhPad ? "正在检查游戏，请稍后重试" : "Checking game, try again shortly", Toast.LENGTH_SHORT).show();
+                        return;
+                    }
+                    onPlayClicked(0, true);
+                }, null, null, false);
         addOptionRow(list, findOption("NX_P5R_PROMPT_STYLE"));
         Option touchStyle = findOption("NX_P5R_PAD_STYLE");
         if (touchStyle != null) addOptionRow(list, touchStyle);
+        for (String key : ACTION_OPTIONS) addOptionRow(list, findOption(key));
 
         // Move Controls Editor right beneath master On-Screen Controls toggle
         addActionRow(list,
@@ -1562,14 +1670,15 @@ public class Launcher extends Activity {
                     @Override
                     public void onClick(View v) {
                         if (!hasAccess()) { askAccess(); return; }
-                        save();
-                        startActivity(new Intent(Launcher.this, ControlsEditor.class));
+                        if (!save()) return;
+                        startActivity(new Intent(Launcher.this, ControlsEditor.class)
+                                .putExtra("camera_mode", config.get("NX_CAMERA_MODE")));
                     }
                 }, null, null, true);
         tagSubTabFrom(list, before, 0);
 
         for (Option o : options) {
-            if (o.tab != TAB_CONTROLS || "NX_TOUCH_SHOW".equals(o.key) || "NX_P5R_PAD_STYLE".equals(o.key)
+            if (o.tab != TAB_CONTROLS || o.key.startsWith("NX_TOUCH_ACTION_") || "NX_TOUCH_SHOW".equals(o.key) || "NX_P5R_PAD_STYLE".equals(o.key)
                     || "NX_P5R_PROMPT_STYLE".equals(o.key)) continue;
             int sub = "NX_GAMEPAD_LAYOUT".equals(o.key) ? 1 : 0;
             int b = list.getChildCount();
@@ -1614,6 +1723,7 @@ public class Launcher extends Activity {
                     }), null, null, true);
         }
         tagSubTabFrom(list, controllerRowStart, 1);
+        addPageReset(list, TAB_CONTROLS);
         applySubTabVisibility(TAB_CONTROLS, activeSubTab[TAB_CONTROLS]);
         syncOptionViews();
         refreshControllerFocus(false);
@@ -1676,17 +1786,22 @@ public class Launcher extends Activity {
                 }, false);
 
         addActionRow(list,
-                t("Traducción / Mod (.cpk)", "Translation / CPK Mod"),
-                t("Instala un paquete PATCH1.CPK en mods/translation/",
-                        "Installs a PATCH1.CPK mod into mods/translation/"),
-                t("IMPORTAR CPK", "IMPORT CPK"),
-                new View.OnClickListener() {
-                    @Override
-                    public void onClick(View v) {
-                        if (!hasAccess()) { askAccess(); return; }
-                        pick(PICK_CPK, "*/*", false);
-                    }
+                t("Gestor de mods", "CPK Mod Manager"),
+                t("Prioridad y conflictos de PATCH1.CPK", "Manage PATCH1.CPK priority and conflicts"),
+                t("GESTIONAR", "MANAGE"),
+                v -> {
+                    if (!hasAccess()) { askAccess(); return; }
+                    new PatchManager(this).open(null);
                 }, null, null, false);
+
+        addActionRow(list, SkinManager.title(),
+                SkinManager.tr("手柄图案 · 导入 ZIP 或导出制作模板","Botones de mando · ZIP","Gamepad artwork · ZIP and template"),
+                t("GESTIONAR", "MANAGE"), v -> new SkinManager(this).open(), null, null, false);
+
+        boolean zhShaders = Lang.current().startsWith("zh");
+        addActionRow(list, zhShaders ? "着色器检查" : "Shader check",
+                zhShaders ? "排查角色透明、画面停滞或闪屏" : "Check for missing or damaged shader files",
+                zhShaders ? "检查" : "Check", v -> checkShaders(), null, null, false);
 
         driverSub = addActionRow(list,
                 t("Driver de GPU personalizado", "Custom GPU Driver"),
@@ -1893,11 +2008,17 @@ public class Launcher extends Activity {
                     public void onClick(View v) { pick(PICK_ICON, "image/*", false); }
                 }, null, null, false);
 
+        addPageReset(list, TAB_FILES);
         tagSubTabFrom(list, filesAppStart, 1);
         int filesLogsStart = list.getChildCount();
 
         Option dbgLogOpt = findOption("NX_ENABLE_LOG");
         if (dbgLogOpt != null) addOptionRow(list, dbgLogOpt);
+
+        boolean zhReport = Lang.current().startsWith("zh");
+        addActionRow(list, zhReport ? "匿名崩溃报告" : "Anonymous crash report",
+                zhReport ? "预览后自愿分享，不包含完整日志，不自动上传。" : "Review before sharing. No raw logs or auto-upload.",
+                zhReport ? "预览" : "PREVIEW", v -> LocalDiagnostics.preview(this), null, null, true);
 
         addActionRow(list,
                 t("Registros de depuración", "Debug Logs"),
@@ -1909,6 +2030,7 @@ public class Launcher extends Activity {
                     public void onClick(View v) { exportLogs(); }
                 }, null, null, true);
 
+        addPageReset(list, TAB_FILES);
         tagSubTabFrom(list, filesLogsStart, 2);
         tabLists[TAB_FILES] = list;
         tabScrolls[TAB_FILES] = scroll;
@@ -2035,10 +2157,12 @@ public class Launcher extends Activity {
                         @Override
                         public void onPick(int index) {
                             o.pick = index;
-                            save();
+                            if (!save()) { refresh(); return; }
                             syncOptionViews();
                         }
                     });
+            if ("NX_TOUCH_HIDE".equals(o.key) || "NX_TOUCH_SHOW".equals(o.key))
+                seg.flipOnReselect = false;
             o.segView = seg;
             row.addView(seg, new LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, dp(36)));
         }
@@ -2108,6 +2232,12 @@ public class Launcher extends Activity {
             Integer s = rowSubTabs.get(child);
             if (s != null) {
                 child.setVisibility(s == subIdx ? View.VISIBLE : View.GONE);
+            }
+        }
+        if (tab == TAB_CONTROLS && !TouchDeck.TOUCH.equals(TouchDeck.active(config))) {
+            for (String key : ACTION_OPTIONS) {
+                Option option = findOption(key);
+                if (option.rowView != null) option.rowView.setVisibility(View.GONE);
             }
         }
     }
@@ -2684,12 +2814,13 @@ public class Launcher extends Activity {
         return true;
     }
 
-    private void launchGameWithSlash(int scene) {
+    private void launchGameWithSlash(int scene, boolean testPad) {
         if (launchingGame) return;
         launchingGame = true;
         P5Feedback.confirm(this);
-        if (!save()) { launchingGame = false; return; }
-        Intent game = new Intent(Launcher.this, GameActivity.class).putExtra("p5r_scene_test", scene);
+        if (!testPad && !save()) { launchingGame = false; return; }
+        Intent game = new Intent(Launcher.this, GameActivity.class).putExtra("p5r_scene_test", scene)
+                .putExtra("p5r_test_pad", testPad);
         if (rootFrame == null) {
             startActivity(game);
             return;
@@ -2712,17 +2843,22 @@ public class Launcher extends Activity {
     }
 
     private void onPlayClicked(int scene) {
+        onPlayClicked(scene, false);
+    }
+
+    private void onPlayClicked(int scene, boolean testPad) {
         if (launchingGame) return;
         if (!hasAccess()) {
             askAccess();
             return;
         }
+        if (autoScanRunning) { pendingPlay = scene; return; }
         if (gameUri() != null) {
             if (!gameReadable()) pick(PICK_GAME, "*/*", false);
             else if (!hasKeys()) pick(PICK_KEYS, "*/*", true);
             else if (!prepared()) prepare();
             else if (openGameForRuntime()) {
-                launchGameWithSlash(scene);
+                launchGameWithSlash(scene, testPad);
             } else {
                 tell(t("No se pudo abrir el juego", "The game could not be opened"), gameName());
             }
@@ -2736,7 +2872,7 @@ public class Launcher extends Activity {
             refresh();
             return;
         }
-        launchGameWithSlash(scene);
+        launchGameWithSlash(scene, testPad);
     }
 
     // ---- State sync ----
@@ -2802,6 +2938,7 @@ public class Launcher extends Activity {
             else if ("NX_STRETCH".equals(o.key)) enabled = !uwOn;
             else if ("NX_TOUCH_HIDE".equals(o.key)
                     || "NX_TOUCH_OPACITY".equals(o.key)
+                    || "NX_TOUCH_IDLE_DIM".equals(o.key)
                     || "NX_TOUCH_HAPTICS".equals(o.key)
                     || "NX_STICK_SENSITIVITY".equals(o.key)) enabled = touchOn;
             else if ("NX_CAMERA_SENSITIVITY".equals(o.key)) enabled = touchOn && !"touch".equals(cameraModeValue);
@@ -2817,6 +2954,7 @@ public class Launcher extends Activity {
             if (o.modalBtn != null) o.modalBtn.setEnabled(enabled);
         }
 
+        applySubTabVisibility(TAB_CONTROLS, activeSubTab[TAB_CONTROLS]);
         // Update Home hero spec badges
         Option resOpt = findOption("RESOLUTION");
         Option fpsOpt = findOption("NX_FPS_CAP");
@@ -3087,7 +3225,7 @@ public class Launcher extends Activity {
     }
 
     private String cleanReadySummary() {
-        String drv = activeDriver();
+        String drv = activeDriver(this);
         String drvLabel = drv.isEmpty() ? t("Driver del sistema", "System Driver") : drv;
         return "Persona 5 Royal 1.0.0 · " + drvLabel;
     }
@@ -3104,6 +3242,10 @@ public class Launcher extends Activity {
             body = t("Hace falta acceso a todos los archivos para leer los datos del juego.",
                     "All-files access is required to read your Persona 5 Royal data.");
             playLabel = t("DAR PERMISO", "GRANT ACCESS");
+        } else if (autoScanRunning) {
+            title = t("Buscando el juego…", "Checking game files…");
+            body = gameName();
+            playLabel = t("INICIAR", "PLAY");
         } else if (gameUri() != null && !gameReadable()) {
             warn = true;
             title = t("ARCHIVO NO LEGIBLE", "GAME FILE UNREADABLE");
@@ -3214,7 +3356,15 @@ public class Launcher extends Activity {
             refresh();
             return;
         }
+        if (request == PICK_CPK) {
+            new PatchManager(this).open(data);
+            return;
+        }
         if (data.getData() == null) return;
+        if (request == SkinManager.IMPORT || request == SkinManager.EXPORT) {
+            new SkinManager(this).result(request, data.getData());
+            return;
+        }
         if (request == PICK_GAME) {
             onGamePicked(data.getData());
             refresh();
@@ -3230,10 +3380,6 @@ public class Launcher extends Activity {
         }
         if (request == PICK_DRIVER) {
             importDriver(data.getData());
-            return;
-        }
-        if (request == PICK_CPK) {
-            importCpk(data.getData());
             return;
         }
         try {
@@ -3295,7 +3441,10 @@ public class Launcher extends Activity {
 
     static Map<String, String> readConfig(File f) {
         Map<String, String> out = new LinkedHashMap<>();
-        if (!f.canRead()) return out;
+        if (!f.canRead()) {
+            TouchDeck.normalizeVisibility(out);
+            return out;
+        }
         try (BufferedReader r = new BufferedReader(new FileReader(f))) {
             for (String line; (line = r.readLine()) != null; ) {
                 line = line.trim();
@@ -3304,6 +3453,8 @@ public class Launcher extends Activity {
             }
         } catch (Exception ignored) {
         }
+        TouchDeck.normalizeVisibility(out);
+        if ("90".equals(out.get("NX_FPS_CAP"))) out.put("NX_FPS_CAP", "60");
         return out;
     }
 
@@ -3519,13 +3670,18 @@ public class Launcher extends Activity {
         "NX_MALI_LOW_SHADOWS=0",
         "NX_DISABLE_BLOOM=1",
         "NX_NO_CROWD=0",
-        "NX_SHOW_FPS=1",
+        "NX_SHOW_FPS=0",
         "NX_ENABLE_LOG=1",
         "NX_TOUCH_SHOW=1",
         "NX_TOUCH_HIDE=0",
         "NX_TOUCH_MIRROR=0",
+        "NX_TOUCH_IDLE_DIM=1",
         "NX_TOUCH_OPACITY=100",
         "NX_TOUCH_HAPTICS=0",
+        "NX_TOUCH_ACTION_EYE=1",
+        "NX_TOUCH_ACTION_RUN=1",
+        "NX_TOUCH_ACTION_SOUND=1",
+        "NX_TOUCH_ACTION_GUIDE=0",
         "NX_STICK_SENSITIVITY=100",
         "NX_CAMERA_SENSITIVITY=100%",
         "NX_TOUCH_CAMERA_SENS=375",
@@ -3561,10 +3717,13 @@ public class Launcher extends Activity {
             int eq = line.indexOf('=');
             if (eq > 0) defaults.put(line.substring(0, eq), line.substring(eq + 1));
         }
+        TouchDeck.preset(TouchDeck.TOUCH, false).save(defaults);
         if (writeConfig(f, defaults)) config.putAll(defaults);
     }
 
-    boolean save() {
+    boolean save() { return save(false); }
+
+    private boolean save(boolean resetDeck) {
         if (!hasAccess()) return false;
         dataDir().mkdirs();
         if (!dataDir().isDirectory()) return false;
@@ -3572,7 +3731,9 @@ public class Launcher extends Activity {
         String previousStyle = PadStyle.current(config);
         config.remove("NX_GAMEPAD_MAP");
         for (Option o : options) config.put(o.key, o.values[o.pick]);
-        PadStyle.select(config, previousStyle);
+        TouchDeck.setHidden(config, "1".equals(config.get("NX_TOUCH_HIDE")));
+        if (resetDeck) TouchDeck.preset("xbox", false).save(config);
+        else PadStyle.select(config, previousStyle);
         applyResolutionConfig(config);
         for (String k : new String[] {"RENDER_SCALE", "NX_ANISO_MAX", "NX_LOD_BIAS"}) config.remove(k);
         if ("auto".equals(config.get("NX_MAX_ANISO"))) config.remove("NX_MAX_ANISO");
@@ -3619,14 +3780,14 @@ public class Launcher extends Activity {
 
     // ---- custom GPU driver ----
 
-    File driverDir() {
-        File d = new File(getFilesDir(), "gpu_driver");
+    static File driverDir(Context host) {
+        File d = new File(host.getFilesDir(), "gpu_driver");
         if (!d.exists()) d.mkdirs();
         return d;
     }
 
-    String activeDriver() {
-        try (BufferedReader r = new BufferedReader(new FileReader(new File(driverDir(), "active.txt")))) {
+    static String activeDriver(Context host) {
+        try (BufferedReader r = new BufferedReader(new FileReader(new File(driverDir(host), "active.txt")))) {
             String line = r.readLine();
             return line == null ? "" : line.trim();
         } catch (Exception e) {
@@ -3636,8 +3797,8 @@ public class Launcher extends Activity {
 
     // What the native side did with that driver ("loaded <file>" / "failed"), written on every start: active.txt alone
     // says only what was picked, and a driver that fails to open silently falls back to the system one.
-    String driverStatus() {
-        try (BufferedReader r = new BufferedReader(new FileReader(new File(driverDir(), "status.txt")))) {
+    static String driverStatus(Context host) {
+        try (BufferedReader r = new BufferedReader(new FileReader(new File(driverDir(host), "status.txt")))) {
             String line = r.readLine();
             return line == null ? "" : line.trim();
         } catch (Exception e) {
@@ -3647,19 +3808,19 @@ public class Launcher extends Activity {
 
     void showDriver() {
         if (driverSub == null) return;
-        String a = activeDriver();
+        String a = activeDriver(this);
         if (a.isEmpty()) {
             driverSub.setText(t("Driver del sistema", "System driver"));
             return;
         }
-        if (driverStatus().startsWith("failed"))
+        if (driverStatus(this).startsWith("failed"))
             a += " — " + t("no se pudo cargar, se usa el driver del sistema",
                     "failed to load, the system driver is used");
         driverSub.setText(a);
     }
 
     void removeDriver() {
-        File[] files = driverDir().listFiles();
+        File[] files = driverDir(this).listFiles();
         if (files != null) for (File f : files) f.delete();
         showDriver();
         updateReadiness();
@@ -3677,7 +3838,7 @@ public class Launcher extends Activity {
     void importDriver(Uri uri) {
         try {
             String picked = displayName(uri);
-            File dir = driverDir();
+            File dir = driverDir(this);
             File[] old = dir.listFiles();
             if (old != null) for (File f : old) f.delete();
             String libName = null;
@@ -3724,27 +3885,7 @@ public class Launcher extends Activity {
         }
     }
 
-    void importCpk(Uri uri) {
-        try {
-            File cpkDir = new File(dataDir(), "mods" + File.separator + "translation" + File.separator + "romfs" + File.separator + "CPK");
-            if (!cpkDir.exists()) cpkDir.mkdirs();
-            File dest = new File(cpkDir, "PATCH1.CPK");
-            try (InputStream in = getContentResolver().openInputStream(uri);
-                 OutputStream out = new FileOutputStream(dest)) {
-                if (in == null) throw new java.io.IOException("Cannot open selected file");
-                byte[] buf = new byte[65536];
-                int n;
-                while ((n = in.read(buf)) > 0) out.write(buf, 0, n);
-            }
-            Toast.makeText(this, t("Traducción instalada en mods/translation/ (PATCH1.CPK)",
-                    "Translation installed to mods/translation/ (PATCH1.CPK)"), Toast.LENGTH_LONG).show();
-        } catch (Exception e) {
-            Toast.makeText(this, t("Error al importar CPK: " + e.getMessage(),
-                    "Error importing CPK: " + e.getMessage()), Toast.LENGTH_LONG).show();
-        }
-    }
-
-    private void appendCappedFile(StringBuilder sb, String title, File f, int maxHeadLines, int maxTailLines) {
+    private static void appendCappedFile(StringBuilder sb, String title, File f, int maxHeadLines, int maxTailLines) {
         if (!f.exists() || !f.isFile()) return;
         sb.append("\n=== ").append(title)
                 .append(" (").append(f.length()).append(" bytes, modified ")
@@ -3758,7 +3899,7 @@ public class Launcher extends Activity {
                 total++;
                 if (head.size() < maxHeadLines) {
                     head.add(line);
-                } else {
+                } else if (maxTailLines > 0) {
                     if (tail.size() == maxTailLines) tail.removeFirst();
                     tail.addLast(line);
                 }
@@ -3774,7 +3915,32 @@ public class Launcher extends Activity {
         }
     }
 
+    private static boolean exporting;
+
     void exportLogs() {
+        exportLogs(this, options, null);
+    }
+
+    static void exportGameLogs(Activity host, Map<String, String> saved) {
+        // The pause menu hides startup-only options. Include those, but never dump arbitrary config keys.
+        List<Option> all = new ArrayList<>();
+        initOptions(all);
+        exportLogs(host, all, saved);
+    }
+
+    private static void exportLogs(Activity host, List<Option> options, Map<String, String> saved) {
+        if (exporting) return;
+        exporting = true;
+        StringBuilder settings = new StringBuilder();
+        for (Option o : options) {
+            String val = (o.pick >= 0 && o.pick < o.values.length) ? o.values[o.pick] : "?";
+            if (saved != null) val = saved.getOrDefault(o.key, val);
+            settings.append(o.key).append("=").append(val).append("\n");
+        }
+        LocalDiagnostics.worker.execute(() -> writeReport(host, settings));
+    }
+
+    private static void writeReport(Activity host, StringBuilder settings) {
         try {
             File dl = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS);
             if (!dl.exists()) dl.mkdirs();
@@ -3782,10 +3948,11 @@ public class Launcher extends Activity {
             StringBuilder sb = new StringBuilder();
             sb.append("=== Persona 5 Royal Recomp Log Export ===\n");
             try {
-                android.content.pm.PackageInfo pi = getPackageManager().getPackageInfo(getPackageName(), 0);
+                android.content.pm.PackageInfo pi = host.getPackageManager().getPackageInfo(host.getPackageName(), 0);
                 long vc = Build.VERSION.SDK_INT >= 28 ? pi.getLongVersionCode() : pi.versionCode;
                 sb.append("App: ").append(pi.versionName).append(" (versionCode ").append(vc).append(")\n");
             } catch (Exception ignored) {}
+            LocalDiagnostics.append(host, sb);
             String soc = Build.HARDWARE + " / " + Build.BOARD;
             if (Build.VERSION.SDK_INT >= 31 && Build.SOC_MODEL != null && !Build.SOC_MODEL.isEmpty()) {
                 soc = Build.SOC_MODEL + " (" + soc + ")";
@@ -3794,7 +3961,7 @@ public class Launcher extends Activity {
             sb.append("SoC / Board: ").append(soc).append("\n");
             sb.append("Android: ").append(Build.VERSION.RELEASE).append(" (API ").append(Build.VERSION.SDK_INT).append(")\n");
             try {
-                android.app.ActivityManager am = (android.app.ActivityManager) getSystemService(Context.ACTIVITY_SERVICE);
+                android.app.ActivityManager am = (android.app.ActivityManager) host.getSystemService(Context.ACTIVITY_SERVICE);
                 if (am != null) {
                     android.app.ActivityManager.MemoryInfo mi = new android.app.ActivityManager.MemoryInfo();
                     am.getMemoryInfo(mi);
@@ -3802,18 +3969,15 @@ public class Launcher extends Activity {
                             .append(mi.totalMem / (1024L * 1024L)).append(" MB total\n");
                 }
             } catch (Exception ignored) {}
-            String drv = activeDriver();
-            String drvStatus = driverStatus();
+            String drv = activeDriver(host);
+            String drvStatus = driverStatus(host);
             sb.append("GPU Driver: ").append(drv.isEmpty() ? "System driver" : drv)
                     .append(" (").append(drvStatus.isEmpty() ? "not opened yet" : drvStatus).append(")").append("\n");
             sb.append("Date: ").append(new java.util.Date().toString()).append("\n");
 
-            sb.append("\n=== Active Settings ===\n");
-            for (Option o : options) {
-                String val = (o.pick >= 0 && o.pick < o.values.length) ? o.values[o.pick] : "?";
-                String lbl = (o.pick >= 0 && o.pick < o.labelsEn.length) ? o.labelsEn[o.pick] : "?";
-                sb.append(o.key).append("=").append(val).append(" (").append(lbl).append(")\n");
-            }
+            sb.append("\n=== Settings at export ===\n").append(settings);
+            appendCappedFile(sb, "Java main", new File(host.getNoBackupFilesDir(), "java-main.txt"), 150, 0);
+            appendCappedFile(sb, "Java import", new File(host.getNoBackupFilesDir(), "java-import.txt"), 150, 0);
 
             sb.append("\n=== Mods ===\n");
             File modsDir = new File(dataDir(), "mods");
@@ -3827,6 +3991,7 @@ public class Launcher extends Activity {
                 sb.append("(none)\n");
             }
 
+            appendCappedFile(sb, "GPU capabilities (last recorded launch)", new File(dataDir(), "gpu-capabilities.txt"), 48, 0);
             appendCappedFile(sb, "nx_crash.log", new File(dataDir(), "nx_crash.log"), 300, 300);
             appendCappedFile(sb, "nx.log", new File(dataDir(), "nx.log"), 120, 500);
             appendCappedFile(sb, "nx.log.prev", new File(dataDir(), "nx.log.prev"), 80, 300);
@@ -3846,23 +4011,37 @@ public class Launcher extends Activity {
             }
 
             try (FileWriter fw = new FileWriter(out)) {
-                fw.write(sb.toString());
+                fw.write(LocalDiagnostics.redact(sb.toString()));
             }
 
-            Toast.makeText(this, t("Registros exportados a Download/p5r-log.txt",
-                    "Logs exported to Download/p5r-log.txt"), Toast.LENGTH_SHORT).show();
+            host.runOnUiThread(() -> {
+                exporting = false;
+                if (host.isFinishing() || host.isDestroyed()) return;
+                boolean zh = Lang.current().startsWith("zh");
+                P5Views.showMessageDialog(host, zh ? "诊断报告已保存" : "Report saved",
+                        "Download/p5r-log.txt" + (zh ? "\n仅保存在本机，分享前请检查内容。" : "\nLocal only. Review before sharing."),
+                        zh ? "完成" : "Done", null, zh ? "分享" : "Share", () -> shareReport(host, out), null);
+            });
+        } catch (Exception e) {
+            host.runOnUiThread(() -> {
+                exporting = false;
+                if (!host.isFinishing() && !host.isDestroyed()) P5Views.showMessageDialog(host, Lang.t("Error de exportación","Export failed"), String.valueOf(e.getMessage()), "OK", null, null, null, null);
+            });
+        }
+    }
 
-            Uri logUri = Uri.parse("content://" + getPackageName() + ".logprovider" + out.getAbsolutePath());
+    private static void shareReport(Activity host, File out) {
+        try {
+            Uri logUri = Uri.parse("content://" + host.getPackageName() + ".logprovider" + out.getAbsolutePath());
             Intent share = new Intent(Intent.ACTION_SEND);
             share.setType("text/plain");
             share.putExtra(Intent.EXTRA_STREAM, logUri);
             share.putExtra(Intent.EXTRA_SUBJECT, "Persona 5 Royal Debug Log");
             share.setClipData(ClipData.newRawUri("Log", logUri));
             share.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
-            startActivity(Intent.createChooser(share, t("Compartir archivo de registros", "Share log file")));
+            host.startActivity(Intent.createChooser(share, Lang.t("Compartir archivo de registros", "Share log file")));
         } catch (Exception e) {
-            Toast.makeText(this, t("Error al exportar registros: " + e.getMessage(),
-                    "Error exporting logs: " + e.getMessage()), Toast.LENGTH_LONG).show();
+            P5Views.showMessageDialog(host, Lang.t("Error al compartir","Share failed"), String.valueOf(e.getMessage()), "OK", null, null, null, null);
         }
     }
 

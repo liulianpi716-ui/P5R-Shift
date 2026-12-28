@@ -49,6 +49,12 @@ final class ControllerStyles {
         edit.apply();
     }
 
+    static void resetVisible(Context context) {
+        List<InputDevice> devices = connected(context);
+        if (devices.isEmpty()) save(context, null, AUTO);
+        for (InputDevice device : devices) save(context, device, AUTO);
+    }
+
     static int resolved(Context context, InputDevice device) {
         return ControllerStyleRules.deviceStyle(preference(context, device), device.getVendorId(),
                 device.getProductId(), device.getName());

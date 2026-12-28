@@ -94,7 +94,7 @@ static VkImageView ripple_source(VkCommandBuffer cb, GpuImage& src) {
         VkMemoryAllocateInfo ai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
         ai.allocationSize = req.size;
         ai.memoryTypeIndex = memory_type(req.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
-        if (p_vkAllocateMemory(dev, &ai, nullptr, &copy.memory) != VK_SUCCESS ||
+        if (allocate_gpu_memory(ai, copy.memory) != VK_SUCCESS ||
             p_vkBindImageMemory(dev, copy.image, copy.memory, 0) != VK_SUCCESS) return fail();
         VkImageViewCreateInfo vi{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
         vi.image = copy.image;
@@ -1439,13 +1439,21 @@ inline bool effective_primitive_restart(uint32_t mode, bool indexed) {
     return s_prim_restart_on && indexed && g_state.restart && (strip || (list && vk_list_restart()));
 }
 
-inline void effective_draw_state_overrides(const Targets& t, bool tex_empty, BlendTarget (&out_blend)[8],
+inline void effective_draw_state_overrides(const Targets& t, bool tex_empty, bool solid_ui_quad, BlendTarget (&out_blend)[8],
                                            ChannelMaskInfo& out_mask, DepthStencilInfo& out_depth) {
     std::copy_n(g_state.blend, 8, out_blend);
     out_mask = g_state.mask;
     for (uint32_t k = 0; k < 8; k++) out_mask.mask[k] &= 0xF;
     out_depth = g_state.depth;
     const bool ui = live_ui_draw(t);
+    // Solid menu tints use straight RGB. Squaring source alpha leaves an opaque
+    // background at 202/255 (Equip) or 197/255 (Assist). The HUD compositor then
+    // darkens it except where a later mask clears alpha. Keep mask blends intact.
+    if (solid_ui_quad && g_state.color.blend_enable[0] && out_mask.mask[0] == 0xf) {
+        auto& b = out_blend[0];
+        if (b.src_rgb == 5 && b.dst_rgb == 6 && b.src_a == 5 && b.dst_a == 6 && b.eq_rgb == 1 && b.eq_a == 1)
+            b.src_a = 2;  // ONE: As + Ad * (1 - As)
+    }
     if (ui && out_depth.depth_func == 3 && !out_depth.depth_write) out_depth.depth_func = 0x83;
     if (s_keep_hud_alpha && g_state.color.blend_enable[0] && (out_mask.mask[0] & 0xF) == 0xF && ui &&
         (s_keep_hud_alpha == 2 || !tex_empty)) {
@@ -1465,13 +1473,13 @@ inline void effective_draw_state_overrides(const Targets& t, bool tex_empty, Ble
     }
 }
 
-void wall_pass_draw(const Targets& t, const ShaderInfo* vs, const ShaderInfo* fs, bool tex_empty) {
+void wall_pass_draw(const Targets& t, const ShaderInfo* vs, const ShaderInfo* fs, bool tex_empty, bool solid_ui_quad) {
     WallFrame& f = g_wall->f;
     WallPass& p = f.passes[f.active];
     BlendTarget blend[8]{};
     ChannelMaskInfo mask{};
     DepthStencilInfo depth{};
-    effective_draw_state_overrides(t, tex_empty, blend, mask, depth);
+    effective_draw_state_overrides(t, tex_empty, solid_ui_quad, blend, mask, depth);
     WallDraw& last = p.last;
     last.id = g_stats.done;
     last.mask = 0;
@@ -1517,7 +1525,7 @@ void wall_pass_draw(const Targets& t, const ShaderInfo* vs, const ShaderInfo* fs
 }
 
 void set_dynamic(VkCommandBuffer cb, const VkViewport& vp, const VkRect2D& sc, const Targets& t, uint32_t mode,
-                 bool indexed, bool tex_empty) {
+                 bool indexed, bool tex_empty, bool solid_ui_quad) {
     Bound& b = g_bound;
     const State& s = g_state;
     const DynamicStateCaps& dc = vk_dynamic_caps();
@@ -1565,7 +1573,7 @@ void set_dynamic(VkCommandBuffer cb, const VkViewport& vp, const VkRect2D& sc, c
     ChannelMaskInfo eff_mask;
     const bool need_blend_override = (cnt > 0 && (dc.color_blend_equation || dc.color_write_mask));
     if (need_blend_override) {
-        effective_draw_state_overrides(t, tex_empty, eff_blend, eff_mask, eff_depth);
+        effective_draw_state_overrides(t, tex_empty, solid_ui_quad, eff_blend, eff_mask, eff_depth);
     } else if (live_ui_draw(t)) {
         if (eff_depth.depth_func == 3 && !eff_depth.depth_write) eff_depth.depth_func = 0x83;
         if (const uint32_t live = live_flags()) {
@@ -2488,6 +2496,7 @@ bool draw(VkCommandBuffer cb, const Targets& t, uint32_t mode, bool indexed, con
         uint32_t mode = 0;
         bool indexed = false;
         bool textures_empty = false;
+        bool solid_ui_quad = false;
         bool ui_draw = false;
         bool uw_scaled = false;
         bool uw_frag_wide = false;
@@ -2558,6 +2567,8 @@ bool draw(VkCommandBuffer cb, const Targets& t, uint32_t mode, bool indexed, con
     }
 
     const bool tex_empty = g_textures.active_bindings().empty();
+    const bool solid_ui_quad = s_keep_hud_alpha && tex_empty && indexed && c.i[0] == 4 &&
+        s_cached_c0_is_1280_bgra8 && fs && fs->hash == "6103f5f6cb2c2247" && vs->hash == "6b3a35b4c0ec1891";
     const bool ui_draw = live_ui_draw(tt);
     if (uw_on() && s_uw_cam_patch && !g_uw_wide && s_cached_c0_is_bgra8_rt) {
         uw_ui_vertex_shader(vs);
@@ -2684,6 +2695,7 @@ bool draw(VkCommandBuffer cb, const Targets& t, uint32_t mode, bool indexed, con
                 (dc.primitive_restart_enable || e.indexed == indexed) &&
                 e.layout == layout.layout &&
                 e.textures_empty == tex_empty &&
+                e.solid_ui_quad == solid_ui_quad &&
                 e.ui_draw == ui_draw &&
                 e.uw_scaled == uw_scaled &&
                 e.uw_frag_wide == uw_frag_wide) {
@@ -2710,7 +2722,7 @@ bool draw(VkCommandBuffer cb, const Targets& t, uint32_t mode, bool indexed, con
         std::copy_n(g_state.streams.begin(), key.stream_count, key.streams);
         key.color = g_state.color, key.polygon = g_state.polygon;
         if (wall_bias) key.polygon.offset_enables = 7;
-        effective_draw_state_overrides(tt, tex_empty, key.blend, key.mask, key.depth);
+        effective_draw_state_overrides(tt, tex_empty, solid_ui_quad, key.blend, key.mask, key.depth);
         key.restart = effective_primitive_restart(mode, indexed) ? 1 : 0;
         if (indexed && g_state.restart) restart_stats(mode, c);
         frame_draws(vs, indexed ? uint64_t(c.i[0]) : uint64_t(c.i[1]));
@@ -2808,7 +2820,7 @@ bool draw(VkCommandBuffer cb, const Targets& t, uint32_t mode, bool indexed, con
             PipeMru* ways = s_pipe_mru[pf_bucket];
             for (int j = kPipeFastWays - 1; j > 0; j--) ways[j] = ways[j - 1];
             ways[0] = {vs, fs, s_cached_formats_hash, s_cached_pipe_hash_lo, s_cached_pipe_hash_hi,
-                       layout.layout, pipeline, eff_mode, indexed, tex_empty, ui_draw, uw_scaled, uw_frag_wide};
+                       layout.layout, pipeline, eff_mode, indexed, tex_empty, solid_ui_quad, ui_draw, uw_scaled, uw_frag_wide};
         }
     }
     const uint64_t t_after_pipe = draw_fast_ticks();
@@ -2914,7 +2926,7 @@ bool draw(VkCommandBuffer cb, const Targets& t, uint32_t mode, bool indexed, con
         sc = {{sc.offset.x * 3 / 4, sc.offset.y * 3 / 4}, {sc.extent.width * 3 / 4, sc.extent.height * 3 / 4}};
     }
     vp.y += vp.height, vp.height = -vp.height;
-    set_dynamic(cb, vp, sc, tt, mode, indexed, tex_empty);
+    set_dynamic(cb, vp, sc, tt, mode, indexed, tex_empty, solid_ui_quad);
     }
 
     trace_skin(indexed, c, vs, fs);
@@ -3081,7 +3093,7 @@ bool draw(VkCommandBuffer cb, const Targets& t, uint32_t mode, bool indexed, con
             log("p5r FXAA diagnostic: %llu LOAD changes with draw issued", (unsigned long long)issued);
     }
     g_stats.done++;
-    if (g_wall && g_wall->f.active >= 0) wall_pass_draw(tt, vs, fs, tex_empty);
+    if (g_wall && g_wall->f.active >= 0) wall_pass_draw(tt, vs, fs, tex_empty, solid_ui_quad);
     if (nx::nvn::midtrace::enabled() && tt.color_count) {  // batch 39: first RGB write candidate
         const uint64_t rf_t = replay_frame_id();
         const uint64_t pass_t = current_pass_serial();
@@ -3185,14 +3197,21 @@ void linear_targets_write_back(VkCommandBuffer cb) {  // before the submit ends,
     gpu_gap_writeback_begin(cb);
     // Optional P5R depth-pyramid readback: borrow one cached buffer for the complete submit or use the ring.
     Upload cached{};
-    uint64_t offsets[6] = {};
+    uint64_t offsets[7] = {};
     bool use_cached = false;
+    uint32_t mali_width = 0, mali_height = 0;
 #if defined(__ANDROID__) && defined(NX_P5R)
     const char* resolution = std::getenv("NX_3D_RES");
     const char* cached_option = std::getenv("NX_P5R_CACHED_READBACK");
     const char* handheld = std::getenv("NX_HANDHELD");
+    if (resolution && is_mali()) {
+        if (std::strcmp(resolution, "2560x1440") == 0) { mali_width = 1280; mali_height = 720; }
+        if (std::strcmp(resolution, "1920x1080") == 0) { mali_width = 960; mali_height = 540; }
+        if (std::strcmp(resolution, "1280x720") == 0) { mali_width = 640; mali_height = 360; }
+        if (std::strcmp(resolution, "960x540") == 0) { mali_width = 480; mali_height = 270; }
+    }
     use_cached = (!handheld || std::strcmp(handheld, "0") == 0) &&
-                 resolution && std::strcmp(resolution, "3840x2160") == 0 &&
+                 (mali_width || (resolution && std::strcmp(resolution, "3840x2160") == 0)) &&
                  (!cached_option || std::strcmp(cached_option, "0") != 0);
 #endif
     if (plat::kDiagnostics && (live_flags() & kLiveP5rReadback)) {
@@ -3208,29 +3227,36 @@ void linear_targets_write_back(VkCommandBuffer cb) {  // before the submit ends,
                     c.tx->stride, unsigned(c.img->format), c.texel);
         }
     }
-    if (todo.size() == 6) {
-        constexpr uint32_t widths[] = {1920, 960, 480, 240, 120, 60};
-        constexpr uint32_t heights[] = {1080, 540, 270, 135, 68, 34};
+    // A crowded field may submit one unrelated target alongside the six depth levels.
+    if (use_cached && (todo.size() == 6 || (mali_width && todo.size() == 7))) {
+        uint32_t widths[6] = {mali_width ? mali_width : 1920u};
+        uint32_t heights[6] = {mali_height ? mali_height : 1080u};
+        for (unsigned i = 1; i < 6; ++i) {
+            widths[i] = (widths[i - 1] + 1) / 2;
+            heights[i] = (heights[i - 1] + 1) / 2;
+        }
         unsigned seen = 0;
         uint64_t total = 0;
         bool pyramid = true;
-        for (unsigned k = 0; k < 6; ++k) {
+        for (size_t k = 0; k < todo.size(); ++k) {
             const Copy& c = todo[k];
+            offsets[k] = UINT64_MAX;
             unsigned level = 0;
             while (level < 6 && (c.tx->width != widths[level] || c.tx->height != heights[level])) ++level;
-            if (level == 6 || (seen & (1u << level)) || c.img->format != VK_FORMAT_R32_SFLOAT ||
-                c.texel != 4 || (level < 3 && c.tx->stride != uint64_t(c.tx->width) * 4)) {
+            if (level == 6) continue;
+            if ((seen & (1u << level)) || c.img->format != VK_FORMAT_R32_SFLOAT ||
+                c.texel != 4) {
                 pyramid = false;
                 break;
             }
             seen |= 1u << level;
-            offsets[k] = UINT64_MAX;
-            if (level < 3) {
+            // Vulkan leaves row padding untouched. Keep padded levels on the original ring.
+            if (level < 3 && c.tx->stride == uint64_t(c.tx->width) * 4) {
                 offsets[k] = (total + 15) & ~15ull;
                 total = offsets[k] + uint64_t(c.tx->stride) * (c.tx->height - 1) + uint64_t(c.tx->width) * 4;
             }
         }
-        if (pyramid && seen == 63 && use_cached) cached = frame_cached_readback_alloc(total);
+        if (pyramid && seen == 63) cached = frame_cached_readback_alloc(total);
     }
     // One barrier into the copies and one out of them. Stack buffers avoid per-submit heap allocations.
     constexpr size_t kStackBarriers = 16;

@@ -24,6 +24,9 @@ final class LangZh {
     }
 
     static {
+        put("CPK Mod Manager", "模组管理器");
+        put("Manage PATCH1.CPK priority and conflicts", "管理多个 PATCH1.CPK 的优先级与资源冲突");
+        put("MANAGE", "管理");
         put("Game Action Bindings", "游戏动作改键");
         put("Edit buttons for game actions", "编辑游戏动作的按键绑定");
         put("Scene tests and debug bookmarks", "剧情测试与调试书签");
@@ -55,7 +58,7 @@ final class LangZh {
         put("Hides the on-screen mouse cursor while touch input keeps working", "隐藏屏幕上的鼠标光标，触屏操作仍然有效");
         put("How far the camera turns for the same finger movement", "使用触屏滑动控制视角方向时的灵敏度");
         put("Touchscreen", "触屏");
-        put("Touchscreen uses mouse input and hides the right camera wheel; movement stick and buttons stay", "触屏用鼠标操作并隐藏右侧视角轮盘；保留左侧移动轮盘和屏幕按键");
+        put("Touchscreen uses mouse input and hides the right camera wheel; movement stick and buttons stay", "轻点可操作菜单。右侧拖动时，移动轮盘跟随落点，固定轮盘常驻，位置可在布局中调整。");
         put("A click under the thumb when a touch button is pressed (separate from in-game rumble)", "按下屏幕按键时轻微震动（与游戏内震动互不影响）");
         put("SOFT", "轻");
         put("CONTROLS LAYOUT", "按键布局");
@@ -135,9 +138,9 @@ final class LangZh {
         put("Tactile vibration feedback on tabs, toggles, and PLAY", "标签、开关与“开始游戏”的触感反馈");
         put("Custom Home Shortcut Icon", "自定义主屏幕图标");
         put("Pins a home screen shortcut using your own picture", "用你自己的图片固定一个主屏幕快捷方式");
-        put("Debug Logs", "调试日志");
-        put("Exports device info, settings, crash log, nx.log & logcat to Download/p5r-log.txt", "把设备信息、设置、崩溃日志、nx.log 与 logcat 导出到 Download/p5r-log.txt");
-        put("EXPORT LOGS", "导出日志");
+        put("Debug Logs", "本地诊断报告");
+        put("Exports device info, settings, crash log, nx.log & logcat to Download/p5r-log.txt", "含退出原因、构建编号、配置和日志，仅手动导出到 Download/p5r-log.txt");
+        put("EXPORT LOGS", "导出报告");
         put("Original project", "原始项目");
         put("All credit for the original port belongs to Brandon04Gonzalez.", "原版移植的全部功劳归 Brandon04Gonzalez。");
         put("OPEN GITHUB", "打开 GitHub");
@@ -217,9 +220,8 @@ final class LangZh {
         put("In-game text language (voice track is chosen in-game)", "游戏内文本语言（语音在游戏内选择）");
         put("Automatic", "自动");
         put("Frame Rate Cap", "帧率上限");
-        put("90 FPS (Experimental)", "90 FPS（实验性）");
         put("120 FPS (Experimental)", "120 FPS（实验性）");
-        put("90 and 120 FPS are available in some scenes. Restart the game to apply changes.", "部分场景支持 90 和 120 FPS。更改后需重启游戏。");
+        put("120 FPS is available in some scenes. Restart the game to apply changes.", "部分场景支持 120 FPS。更改后需重启游戏。");
         put("Async Replay Thread", "异步重放线程");
         put("Overlaps command recording and Vulkan replay across Big cores", "在大核之间重叠指令录制与 Vulkan 重放");
         put("Shader Compilation", "着色器编译");
@@ -256,6 +258,8 @@ final class LangZh {
         put("NORMAL", "标准");
         put("LARGE", "大");
         put("Button Opacity", "按键不透明度");
+        put("Dim idle controls", "空闲时自动变淡");
+        put("Dim touch controls after 8 seconds without touch input", "连续 8 秒没有触摸时降低按键不透明度");
         put("Transparency of on-screen touch controls", "屏幕虚拟按键的透明度");
         put("Touch Stick Sensitivity", "触屏移动灵敏度");
         put("Response multiplier for the virtual left analog stick", "数值越高，虚拟左摇杆推得越少就能全速移动");
@@ -300,6 +304,14 @@ final class LangZh {
         put("Unsaved changes", "有未保存的更改");
         put("Back", "返回");
         put("Cancel", "取消");
+        put("Checking game files…", "正在识别游戏文件…");
+        put("Counting old shader files…", "正在统计旧着色器文件…");
+        put("Cleaning old shader cache (%d of %d)…", "正在清理旧着色器缓存（%d / %d）…");
+        put("Cleaning temporary files…", "正在清理临时文件…");
+        put("Current page", "当前页面");
+        put("Restore defaults", "恢复默认设置");
+        put("Restore only this page to its defaults?", "确定将本页设置恢复为默认值吗？");
+        put("Restore", "恢复");
         put("Options", "选项");
         put("Categories", "分类");
         put("Unsaved", "未保存");
@@ -348,7 +360,6 @@ final class LangZh {
         put("P5 Pop", "P5 风格");
         put("Move", "调整位置");
         put("30 fps", "30 帧");
-        put("90 fps", "90 帧");
         put("Normal", "标准");
         put("Strong", "强");
         put("30 FPS", "30 帧");

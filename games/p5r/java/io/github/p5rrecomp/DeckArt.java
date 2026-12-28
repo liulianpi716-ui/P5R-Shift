@@ -10,11 +10,15 @@ import android.util.LruCache;
 
 final class DeckArt implements AutoCloseable {
     private final DeckShader shader;
+    private final ButtonSkin skin;
     private final LruCache<String, Bitmap> cache = new LruCache<String, Bitmap>(16 * 1024 * 1024) {
         @Override protected int sizeOf(String key, Bitmap value) { return value.getAllocationByteCount(); }
     };
 
-    DeckArt(Context context) { shader = new DeckShader(context); }
+    DeckArt(Context context) {
+        shader = new DeckShader(context);
+        skin = ButtonSkin.active(context);
+    }
 
     void draw(Canvas canvas, TouchDeck.Key key, float cx, float cy, float r,
               int globalOpacity, boolean selected) {
@@ -23,8 +27,18 @@ final class DeckArt implements AutoCloseable {
         int rim = key.source<4 && key.code==14 ? Math.min(20,Math.max(1,Math.round(canvas.getHeight()*.005f*Math.min(192,radius)/radius))) : 0;
         int opacity = Math.max(10, Math.min(100, globalOpacity));
         String id = key.source + ":" + key.code + ":" + Math.min(radius, 192) + ":" + opacity + ":" + key.alpha + ":" + rim;
-        Bitmap bitmap = cache.get(id);
-        if (bitmap == null || bitmap.isRecycled()) {
+        boolean custom = false;
+        if (skin != null && key.source < 4) {
+            float alpha = opacity * key.alpha / 10000f;
+            if (key.code == 14) {
+                custom = skin.draw(canvas,16,cx,cy,r,alpha,false);
+            } else {
+                int slot = key.code > 14 ? key.code-1 : key.code;
+                custom = skin.draw(canvas,slot,cx,cy,r,alpha,false);
+            }
+        }
+        Bitmap bitmap = custom ? null : cache.get(id);
+        if (!custom && (bitmap == null || bitmap.isRecycled())) {
             bitmap = shader.render(key, radius, opacity, rim);
             if (bitmap != null) cache.put(id, bitmap);
         }
@@ -35,6 +49,8 @@ final class DeckArt implements AutoCloseable {
             canvas.drawBitmap(bitmap, null,
                     new RectF(cx - width * .5f, cy - extent, cx + width * .5f, cy + extent), paint);
         }
+        if (skin != null && key.source < 4 && key.code == 14)
+            skin.draw(canvas,17,cx,cy,r*.46f,opacity * key.alpha / 10000f,false);
         if (selected) {
             Paint outline = new Paint(Paint.ANTI_ALIAS_FLAG);
             outline.setStyle(Paint.Style.STROKE);

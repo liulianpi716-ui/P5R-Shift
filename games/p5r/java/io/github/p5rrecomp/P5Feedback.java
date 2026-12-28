@@ -21,7 +21,8 @@ final class P5Feedback {
     private static final int SFX_CONFIRM = 2;
     private static final int SFX_CANCEL = 3;
     private static final int SFX_DOWN = 4, SFX_UP = 5;
-    private static final int SFX_COUNT = 6;
+    private static final int ACTION_PRESS = 6;
+    private static final int SFX_COUNT = 7;
 
     private static boolean initialized = false;
     private static boolean sfxEnabled = true;
@@ -42,8 +43,9 @@ final class P5Feedback {
             tracks[SFX_TAB] = buildStaticTrack(synthTab());
             tracks[SFX_CONFIRM] = buildStaticTrack(synthConfirm());
             tracks[SFX_CANCEL] = buildStaticTrack(synthCancel());
-            tracks[SFX_DOWN] = buildStaticTrack(menuClick(app, "down"));
-            tracks[SFX_UP] = buildStaticTrack(menuClick(app, "up"));
+            tracks[SFX_DOWN] = buildStaticTrack(menuClick(app, "mouse-down"));
+            tracks[SFX_UP] = buildStaticTrack(menuClick(app, "mouse-up"));
+            tracks[ACTION_PRESS] = buildStaticTrack(menuClick(app, "action-press"));
         } catch (Throwable ignored) {
         }
     }
@@ -169,7 +171,7 @@ final class P5Feedback {
     // Separate press and release, signed little-endian PCM, 22050 Hz, mono.
     private static short[] menuClick(Context context, String part) throws java.io.IOException {
         try (java.io.DataInputStream in = new java.io.DataInputStream(
-                context.getAssets().open("controls/mouse-" + part + ".pcm"))) {
+                context.getAssets().open("controls/" + part + ".pcm"))) {
             byte[] data = new byte[in.available()];
             in.readFully(data);
             short[] samples = new short[data.length / 2];
@@ -248,8 +250,16 @@ final class P5Feedback {
         }
     }
 
-    private static synchronized void playSfx(int id) {
-        if (!sfxEnabled || id < 0 || id >= SFX_COUNT) return;
+    static void actionSound() {
+        playTrack(ACTION_PRESS);
+    }
+
+    private static void playSfx(int id) {
+        if (sfxEnabled) playTrack(id);
+    }
+
+    private static synchronized void playTrack(int id) {
+        if (id < 0 || id >= SFX_COUNT) return;
         AudioTrack t = tracks[id];
         if (t == null || t.getState() != AudioTrack.STATE_INITIALIZED) return;
         try {
